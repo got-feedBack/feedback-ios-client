@@ -1,0 +1,30 @@
+# Xcode generated
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.moved-aside
+
+# Xcode Schemes (keep shared schemes, ignore personal)
+!*.xcodeproj/xcshareddata/
+*.xcodeproj/xcuserdata/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# macOS
+.DS_Store
+*.DS_Store
+
+# Instruments
+*.trace
+
+# Simulator
+*.app
+
+# Credentials — never commit
+*.p12
+*.mobileprovision
+*.xcconfig
