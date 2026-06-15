@@ -11,7 +11,7 @@ import SwiftUI
 struct FeedbackClientApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            SettingsView()
         }
     }
 }

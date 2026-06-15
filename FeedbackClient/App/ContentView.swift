@@ -4,21 +4,9 @@
 //
 
 //
+//  NOTE: This file is no longer used. SettingsView is now the root view.
+//  This stub remains to avoid Xcode project file churn during Phase 1.
+//  It will be removed entirely in Phase 2.
+//
 
-import SwiftUI
 
-struct ContentView: View {
-    var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
-        }
-        .padding()
-    }
-}
-
-#Preview {
-    ContentView()
-}
