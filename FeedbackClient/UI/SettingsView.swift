@@ -70,11 +70,13 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .accessibilityLabel("Server host address")
+                        .accessibilityIdentifier("hostField")
                     
                     // Port input field (numeric keyboard via String proxy)
                     TextField("Port", text: $portString)
                         .keyboardType(.numberPad)
                         .accessibilityLabel("Server port number")
+                        .accessibilityIdentifier("portField")
                         .onAppear {
                             // Initialize portString from the persisted port value
                             portString = String(port)
