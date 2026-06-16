@@ -38,11 +38,15 @@ enum IdentityProvisionerError: Error, LocalizedError {
     }
 }
 
-/// Manages the localhost TLS identity stored in the app's Keychain.
+/// Provisions and manages the localhost TLS identity stored in the app's Keychain.
 ///
-/// All entry points are idempotent. This type is extended in subsequent chunks to add
-/// certificate construction (CHUNK 3), Keychain import and SecIdentity pairing (CHUNK 4),
-/// and the full `provisionIdentity()` integration surface (CHUNK 5).
+/// Three operations are exposed, each idempotent:
+/// - `provisionPrivateKey()` — retrieves or generates the EC P-256 private key.
+/// - `buildSelfSignedCertificate(privateKey:)` — constructs a self-signed X.509
+///   certificate covering `localhost` and `127.0.0.1`.
+/// - `provisionIdentity()` — top-level entry point that returns a matched
+///   `SecIdentity` (private key + certificate pair) ready for use with
+///   `NWProtocolTLS.Options`.
 struct IdentityProvisioner {
 
     // Reverse-DNS tag that uniquely identifies the localhost TLS private key in this
@@ -60,7 +64,7 @@ struct IdentityProvisioner {
     /// none is found.
     ///
     /// The returned `SecKey` is suitable for wrapping with `Certificate.PrivateKey(_:)`
-    /// in the certificate-construction step (CHUNK 3).
+    /// in the certificate-construction step.
     ///
     /// - Returns: The existing or newly generated EC P-256 private key.
     /// - Throws: `IdentityProvisionerError` on key-generation or Keychain failure.
@@ -215,7 +219,7 @@ extension IdentityProvisioner {
     /// exists in the app's Keychain, it is returned directly. A new certificate is
     /// generated and imported only when none is found.
     ///
-    /// This is the integration surface consumed by Task 3 (NWListener TLS configuration).
+    /// The returned identity is suitable for configuring `NWProtocolTLS.Options`.
     ///
     /// - Returns: A `SecIdentity` whose certificate covers `localhost` / `127.0.0.1`
     ///   and whose private key is accessible via `SecIdentityCopyPrivateKey`.
