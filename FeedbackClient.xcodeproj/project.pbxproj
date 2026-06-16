@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		CE475CA52FE0000000000003 /* X509 in Frameworks */ = {isa = PBXBuildFile; productRef = CE475CA52FE0000000000002 /* X509 */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		79099D9E2FE0549C00584AA8 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -33,7 +37,7 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		796095702FE0BA0F004C1988 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+		796095702FE0BA0F004C1988 /* Exceptions for "FeedbackClient" folder in "FeedbackClient" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Resources/Info.plist,
@@ -46,7 +50,7 @@
 		79099D922FE0549A00584AA8 /* FeedbackClient */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
-				796095702FE0BA0F004C1988 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+				796095702FE0BA0F004C1988 /* Exceptions for "FeedbackClient" folder in "FeedbackClient" target */,
 			);
 			path = FeedbackClient;
 			sourceTree = "<group>";
@@ -68,6 +72,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CE475CA52FE0000000000003 /* X509 in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -131,6 +136,7 @@
 			);
 			name = FeedbackClient;
 			packageProductDependencies = (
+				CE475CA52FE0000000000002 /* X509 */,
 			);
 			productName = FeedbackClient;
 			productReference = 79099D902FE0549A00584AA8 /* FeedbackClient.app */;
@@ -214,6 +220,9 @@
 			);
 			mainGroup = 79099D872FE0549A00584AA8;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				CE475CA52FE0000000000001 /* XCRemoteSwiftPackageReference "swift-certificates" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 79099D912FE0549A00584AA8 /* Products */;
 			projectDirPath = "";
@@ -593,6 +602,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		CE475CA52FE0000000000001 /* XCRemoteSwiftPackageReference "swift-certificates" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-certificates.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.0.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		CE475CA52FE0000000000002 /* X509 */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = CE475CA52FE0000000000001 /* XCRemoteSwiftPackageReference "swift-certificates" */;
+			productName = X509;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 79099D882FE0549A00584AA8 /* Project object */;
 }
