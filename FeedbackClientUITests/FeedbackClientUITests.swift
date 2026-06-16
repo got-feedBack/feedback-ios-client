@@ -82,8 +82,14 @@ final class FeedbackClientUITests: XCTestCase {
         }
         portField.typeText(testPort)
 
-        // Dismiss keyboard / commit onChange by tapping elsewhere (the section header area).
-        app.staticTexts["Server Address"].tap()
+        // Dismiss keyboard / commit onChange by tapping elsewhere.
+        // Uses the Form's container element rather than a section header's rendered
+        // text: SwiftUI renders Section header text in all-caps at the platform level
+        // (e.g. "Server Address" -> "SERVER ADDRESS"), so matching on the literal
+        // source string is brittle and breaks if that styling or the header text
+        // changes. app.otherElements.firstMatch targets the Form container itself,
+        // which exists regardless of header casing or wording.
+        app.otherElements.firstMatch.tap()
 
         // Terminate and relaunch to verify persistence (not just in-memory state).
         app.terminate()
