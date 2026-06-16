@@ -43,6 +43,9 @@ struct SettingsView: View {
     /// Phase 2 will replace this with actual proxy and WKWebView logic.
     @State private var isConnected: Bool = false
     
+    /// Browses the local network for candidate feedBack servers via Bonjour.
+    @StateObject private var browser = BonjourBrowser()
+    
     // MARK: - Computed Properties
     
     /// The current configuration, constructed from @AppStorage values.
@@ -81,9 +84,10 @@ struct SettingsView: View {
                             // iOS 16-compatible onChange (single parameter, no oldValue).
                             // Range matches ServerConfig.isValid (1...65535) so that only
                             // valid port values are written to UserDefaults.
-                            // Known limitation: if `port` @AppStorage is updated externally
-                            // (e.g. a future Bonjour tap), portString will not reflect the
-                            // change until the view re-appears. Acceptable for Phase 1.
+                            // Known limitation: if `port` @AppStorage is updated externally,
+                            // portString will not reflect the change until the view
+                            // re-appears. Not currently triggered: Bonjour discovery taps
+                            // only set `host`, never `port`. Acceptable for Phase 1.
                             if let newPort = Int(newValue), (1...65535).contains(newPort) {
                                 port = newPort
                             }
@@ -94,7 +98,24 @@ struct SettingsView: View {
                     Text("Enter the IP address or hostname of the feedBack server on your local network.")
                 }
                 
-                // TODO(phase-1): Bonjour discovery list goes here
+                // Bonjour discovery list: tapping a row sets the host field.
+                // Port is left unchanged (resolution is deferred per Phase 1 scope).
+                Section {
+                    if browser.discoveries.isEmpty {
+                        Text("Searching…")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(browser.discoveries) { service in
+                            Button {
+                                host = service.hostname
+                            } label: {
+                                Text(service.hostname)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Discovered on Local Network")
+                }
                 
                 Section {
                     Button("Connect") {
@@ -107,6 +128,12 @@ struct SettingsView: View {
             .navigationTitle("fee[dB]ack")
             .navigationDestination(isPresented: $isConnected) {
                 ConnectingView(config: config)
+            }
+            .onAppear {
+                browser.start()
+            }
+            .onDisappear {
+                browser.stop()
             }
         }
     }
