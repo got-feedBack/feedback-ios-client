@@ -257,8 +257,11 @@ extension IdentityProvisioner {
             kSecAttrPublicKeyHash: appLabel,
         ]
         let addStatus = SecItemAdd(addAttrs as CFDictionary, nil)
-        // errSecDuplicateItem is accepted: the certificate is already present (perhaps
-        // from a prior run where the identity query returned nil for another reason).
+        // errSecDuplicateItem is accepted: the certificate may already be present (e.g.
+        // from a prior run where findExistingIdentity() returned nil for an unrelated
+        // reason).  This acceptance is only safe because the SecIdentity pairing is
+        // re-verified immediately below via findExistingIdentity() /
+        // SecIdentityCopyPrivateKey — do not treat that verification as redundant.
         guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
             throw IdentityProvisionerError.keychainOperationFailed(addStatus)
         }

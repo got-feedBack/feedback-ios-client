@@ -23,8 +23,17 @@ final class IdentityProvisionerTests: XCTestCase {
     func testProvisionPrivateKeyIsIdempotent() throws {
         let first = try IdentityProvisioner.provisionPrivateKey()
         let second = try IdentityProvisioner.provisionPrivateKey()
-        // Both calls must return a reference to the same Keychain item.
-        XCTAssertTrue(first == second)
+        // Compare via kSecAttrApplicationLabel rather than == on the SecKey references.
+        // == relies on undocumented CF pointer-equality/caching behaviour; the label
+        // comparison is the documented, stable identity for a Keychain key item.
+        guard let firstAttrs = SecKeyCopyAttributes(first) as? [CFString: Any],
+              let secondAttrs = SecKeyCopyAttributes(second) as? [CFString: Any],
+              let firstLabel = firstAttrs[kSecAttrApplicationLabel] as? Data,
+              let secondLabel = secondAttrs[kSecAttrApplicationLabel] as? Data else {
+            XCTFail("Failed to read kSecAttrApplicationLabel from one or both keys")
+            return
+        }
+        XCTAssertEqual(firstLabel, secondLabel, "Both calls must return the same Keychain key item")
     }
 
     // MARK: - Certificate construction
@@ -161,6 +170,37 @@ final class IdentityProvisionerTests: XCTestCase {
         XCTAssertTrue(
             names.contains(.ipAddress(ASN1OctetString(contentBytes: loopback[...]))),
             "Identity certificate SAN missing IP:127.0.0.1 — got \(names)"
+        )
+    }
+
+    func testProvisionIdentityPairsWithProvisionedKey() throws {
+        let provisionedKey = try IdentityProvisioner.provisionPrivateKey()
+        let identity = try IdentityProvisioner.provisionIdentity()
+
+        var identityKeyRef: SecKey?
+        let copyStatus = SecIdentityCopyPrivateKey(identity, &identityKeyRef)
+        XCTAssertEqual(copyStatus, errSecSuccess, "SecIdentityCopyPrivateKey failed with OSStatus \(copyStatus)")
+        guard let identityKey = identityKeyRef else {
+            XCTFail("SecIdentityCopyPrivateKey returned nil key")
+            return
+        }
+
+        // Compare via kSecAttrApplicationLabel (the SHA-1 public key hash that
+        // Security.framework assigns at key-generation time) rather than == on the
+        // SecKey references.  Two references to the same Keychain item obtained via
+        // different retrieval paths (SecItemCopyMatching vs SecIdentityCopyPrivateKey)
+        // may have different pointer identities, making == unreliable across paths.
+        guard let provisionedAttrs = SecKeyCopyAttributes(provisionedKey) as? [CFString: Any],
+              let identityAttrs = SecKeyCopyAttributes(identityKey) as? [CFString: Any],
+              let provisionedLabel = provisionedAttrs[kSecAttrApplicationLabel] as? Data,
+              let identityLabel = identityAttrs[kSecAttrApplicationLabel] as? Data else {
+            XCTFail("Failed to read kSecAttrApplicationLabel from one or both keys")
+            return
+        }
+
+        XCTAssertEqual(
+            provisionedLabel, identityLabel,
+            "Identity's private key kSecAttrApplicationLabel does not match provisionPrivateKey()'s key — wrong key was paired"
         )
     }
 }
