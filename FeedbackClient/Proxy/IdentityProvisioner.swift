@@ -3,6 +3,8 @@
 
 import Foundation
 import Security
+import X509
+import SwiftASN1
 
 // NOTE(phase-2): Secure Enclave keys are technically compatible with swift-certificates'
 // Certificate.PrivateKey(secKey:) path (signing via SecKeyCreateSignature works in-enclave,
@@ -16,6 +18,10 @@ enum IdentityProvisionerError: Error, LocalizedError {
     case keyGenerationFailed(String)
     /// A Keychain operation returned an unexpected OSStatus.
     case keychainOperationFailed(OSStatus)
+    /// X.509 certificate construction or DER serialization failed; the underlying reason is included.
+    case certificateConstructionFailed(String)
+    /// The private key and certificate could not be paired into a `SecIdentity`; the reason is included.
+    case identityPairingFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +30,10 @@ enum IdentityProvisionerError: Error, LocalizedError {
         case .keychainOperationFailed(let status):
             let detail = SecCopyErrorMessageString(status, nil).map { $0 as String } ?? "unknown"
             return "Keychain operation failed (OSStatus \(status)): \(detail)"
+        case .certificateConstructionFailed(let reason):
+            return "Certificate construction failed: \(reason)"
+        case .identityPairingFailed(let reason):
+            return "Identity pairing failed: \(reason)"
         }
     }
 }
@@ -125,5 +135,187 @@ struct IdentityProvisioner {
             throw IdentityProvisionerError.keyGenerationFailed(reason)
         }
         return privateKey
+    }
+}
+
+// MARK: - Certificate Construction
+
+extension IdentityProvisioner {
+
+    /// Build a self-signed X.509 v3 certificate for localhost TLS.
+    ///
+    /// The certificate carries a Subject Alternative Name with `localhost` (DNS) and
+    /// `127.0.0.1` (IP), and is valid for ten years from the moment of construction.
+    /// The returned bytes are DER-encoded and suitable for import via
+    /// `SecCertificateCreateWithData`.
+    ///
+    /// - Parameter privateKey: The EC P-256 private key returned by `provisionPrivateKey()`.
+    /// - Returns: DER-encoded certificate bytes.
+    static func buildSelfSignedCertificate(privateKey: SecKey) throws -> Data {
+        do {
+            let certPrivateKey = try Certificate.PrivateKey(privateKey)
+
+            let subjectName = try DistinguishedName {
+                CommonName("FeedbackClient localhost TLS")
+            }
+
+            let ipOctets: [UInt8] = [127, 0, 0, 1]
+            let san = SubjectAlternativeNames([
+                .dnsName("localhost"),
+                .ipAddress(ASN1OctetString(contentBytes: ipOctets[...])),
+            ])
+
+            let extensions = try Certificate.Extensions {
+                san
+            }
+
+            let now = Date()
+            // Ten years — covers the device lifecycle; no CA/Browser Forum constraint applies
+            // to a device-local, self-signed certificate.
+            let notValidAfter = now.addingTimeInterval(315_360_000)
+
+            let cert = try Certificate(
+                version: .v3,
+                serialNumber: Certificate.SerialNumber(),
+                publicKey: certPrivateKey.publicKey,
+                notValidBefore: now,
+                notValidAfter: notValidAfter,
+                issuer: subjectName,
+                subject: subjectName,
+                signatureAlgorithm: .ecdsaWithSHA256,
+                extensions: extensions,
+                issuerPrivateKey: certPrivateKey
+            )
+
+            var coder = DER.Serializer()
+            try coder.serialize(cert)
+            return Data(coder.serializedBytes)
+        } catch let error as IdentityProvisionerError {
+            throw error
+        } catch {
+            throw IdentityProvisionerError.certificateConstructionFailed(error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - Keychain Import and Identity Pairing
+
+extension IdentityProvisioner {
+
+    // Cosmetic label stored on the certificate Keychain item.  kSecAttrLabel is NOT
+    // part of the identity-matching algorithm (see Question F in PLAN.md — matching
+    // uses kSecAttrApplicationLabel on the key vs kSecAttrPublicKeyHash on the cert).
+    // The label is used only as a discriminator when querying for kSecClassIdentity items.
+    private static let certificateLabel: String =
+        "com.feedback.FeedbackClient.proxy.localhost-tls-cert"
+
+    /// Retrieve or provision the localhost TLS identity.
+    ///
+    /// Idempotent: if a matched `SecIdentity` (private key + certificate pair) already
+    /// exists in the app's Keychain, it is returned directly. A new certificate is
+    /// generated and imported only when none is found.
+    ///
+    /// This is the integration surface consumed by Task 3 (NWListener TLS configuration).
+    ///
+    /// - Returns: A `SecIdentity` whose certificate covers `localhost` / `127.0.0.1`
+    ///   and whose private key is accessible via `SecIdentityCopyPrivateKey`.
+    /// - Throws: `IdentityProvisionerError` on any Keychain, key, or construction failure.
+    static func provisionIdentity() throws -> SecIdentity {
+        // Ensure the private key is present first; provisionPrivateKey() is idempotent.
+        let privateKey = try provisionPrivateKey()
+
+        // Return early when a paired identity is already in the Keychain.
+        if let existing = try findExistingIdentity() {
+            return existing
+        }
+
+        // Build the self-signed certificate from the in-Keychain private key.
+        let derBytes = try buildSelfSignedCertificate(privateKey: privateKey)
+
+        guard let secCert = SecCertificateCreateWithData(nil, derBytes as CFData) else {
+            throw IdentityProvisionerError.certificateConstructionFailed(
+                "SecCertificateCreateWithData rejected the DER bytes"
+            )
+        }
+
+        // Read the private key's kSecAttrApplicationLabel.  The system assigns this
+        // automatically at key-generation time (SecKeyCreateRandomKey) as the SHA-1
+        // hash of the public key.  Setting the same value as kSecAttrPublicKeyHash on
+        // the certificate item tells Security.framework how to pair the two into a
+        // SecIdentity.  kSecAttrPublicKeyHash is also auto-derived from the certificate's
+        // embedded public key at import time; the explicit value here is a belt-and-
+        // suspenders measure to make the matching intent unambiguous.
+        guard let keyAttrs = SecKeyCopyAttributes(privateKey) as? [CFString: Any],
+              let appLabel = keyAttrs[kSecAttrApplicationLabel] as? Data else {
+            throw IdentityProvisionerError.keychainOperationFailed(errSecInvalidAttributeKey)
+        }
+
+        let addAttrs: [CFString: Any] = [
+            kSecClass: kSecClassCertificate,
+            kSecValueRef: secCert,
+            kSecAttrLabel: certificateLabel,
+            kSecAttrPublicKeyHash: appLabel,
+        ]
+        let addStatus = SecItemAdd(addAttrs as CFDictionary, nil)
+        // errSecDuplicateItem is accepted: the certificate is already present (perhaps
+        // from a prior run where the identity query returned nil for another reason).
+        guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
+            throw IdentityProvisionerError.keychainOperationFailed(addStatus)
+        }
+
+        // Verify the pairing was formed successfully.
+        guard let identity = try findExistingIdentity() else {
+            throw IdentityProvisionerError.identityPairingFailed(
+                "SecIdentity not found after certificate import — "
+                    + "kSecAttrPublicKeyHash / kSecAttrApplicationLabel may be misaligned"
+            )
+        }
+        return identity
+    }
+
+    // MARK: - Private
+
+    /// Look up an existing matched `SecIdentity` in the Keychain by the certificate label.
+    ///
+    /// - Returns: The `SecIdentity` if one is present and its private key is accessible,
+    ///   or `nil` if no matching identity exists.
+    /// - Throws: `IdentityProvisionerError.identityPairingFailed` when an identity item is
+    ///   found but `SecIdentityCopyPrivateKey` fails (broken pairing).
+    /// - Throws: `IdentityProvisionerError.keychainOperationFailed` for unexpected Keychain
+    ///   API errors.
+    private static func findExistingIdentity() throws -> SecIdentity? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassIdentity,
+            kSecAttrLabel: certificateLabel,
+            kSecReturnRef: true,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+
+        switch status {
+        case errSecSuccess:
+            guard let item else {
+                throw IdentityProvisionerError.keychainOperationFailed(errSecInternalError)
+            }
+            // SAFETY: SecItemCopyMatching with kSecReturnRef: true on kSecClassIdentity
+            // always yields a SecIdentity on errSecSuccess (Security.framework API contract).
+            let identity = item as! SecIdentity
+
+            // Confirm the pairing is intact before returning.
+            var keyRef: SecKey?
+            let copyStatus = SecIdentityCopyPrivateKey(identity, &keyRef)
+            guard copyStatus == errSecSuccess, keyRef != nil else {
+                throw IdentityProvisionerError.identityPairingFailed(
+                    "SecIdentityCopyPrivateKey failed with OSStatus \(copyStatus)"
+                )
+            }
+            return identity
+
+        case errSecItemNotFound:
+            return nil
+
+        default:
+            throw IdentityProvisionerError.keychainOperationFailed(status)
+        }
     }
 }
