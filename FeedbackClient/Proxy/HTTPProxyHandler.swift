@@ -1,0 +1,384 @@
+// HTTPProxyHandler.swift
+// FeedbackClient
+
+import Foundation
+import Network
+
+// MARK: - Supporting types
+
+/// Errors produced during HTTP request proxying.
+enum HTTPProxyHandlerError: Error, LocalizedError {
+    /// The raw bytes from the client could not be parsed as an HTTP/1.1 request.
+    case invalidRequest(String)
+    /// A valid upstream URL could not be constructed from the request path and the configured base URL.
+    case upstreamURLConstruction(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidRequest(let reason):
+            return "Invalid HTTP request: \(reason)"
+        case .upstreamURLConstruction(let reason):
+            return "Could not construct upstream URL: \(reason)"
+        }
+    }
+}
+
+/// A parsed HTTP/1.1 request: request line + headers + body.
+///
+/// `path` holds the full request-target as written in the request line
+/// (e.g. `/api/songs?page=1`). It is not URL-decoded or otherwise interpreted.
+struct ParsedHTTPRequest: Sendable {
+    let method: String
+    let path: String
+    let headers: [(name: String, value: String)]
+    let body: Data
+}
+
+// MARK: - Handler
+
+/// Reverse-proxies a single HTTP/1.1 request from a TLS-terminated `NWConnection`
+/// to the feedBack upstream server, then relays the response back.
+///
+/// One `HTTPProxyHandler` instance handles exactly one request/response cycle.
+/// The connection is always closed when `handle(_:)` returns, whether or not
+/// the request succeeded.
+///
+/// Upstream communication uses `URLSession`. `URLSession` de-chunks
+/// `Transfer-Encoding: chunked` responses transparently (see PLAN.md Question H);
+/// the handler does not attempt to preserve or re-emit raw chunk framing.
+struct HTTPProxyHandler {
+    let upstreamBaseURL: URL
+
+    init(upstreamBaseURL: URL) {
+        self.upstreamBaseURL = upstreamBaseURL
+    }
+
+    /// Handle one HTTP request/response cycle on `connection`.
+    ///
+    /// Reads one HTTP/1.1 request, forwards it to `upstreamBaseURL`, and relays
+    /// the response. Always cancels `connection` on return. On parse failure or
+    /// upstream error, writes a best-effort HTTP error response (400 or 502) before
+    /// closing.
+    ///
+    /// - Parameters:
+    ///   - connection: An accepted, TLS-terminated `NWConnection` from `LocalHTTPSServer`.
+    ///     Must not have been started yet — `handle` calls `connection.start()`.
+    ///   - urlSession: The `URLSession` to use for the upstream request. Defaults to
+    ///     `.shared`; inject a custom session in tests via a mock `URLProtocol`.
+    func handle(_ connection: NWConnection, urlSession: URLSession = .shared) async {
+        connection.start(queue: .global(qos: .userInitiated))
+        defer { connection.cancel() }
+
+        do {
+            let rawRequest = try await readRawRequest(from: connection)
+            let parsed = try HTTPProxyHandler.parseRequest(from: rawRequest)
+            let urlRequest = try buildURLRequest(from: parsed)
+            try await relayResponse(for: urlRequest, to: connection, urlSession: urlSession)
+        } catch let error as HTTPProxyHandlerError {
+            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription ?? "\(error)")
+        } catch {
+            await writeErrorResponse(to: connection, status: 502, message: error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - Request reading and parsing
+
+extension HTTPProxyHandler {
+
+    /// Receive bytes from `connection` until the HTTP header block is complete,
+    /// then read the body if `Content-Length` is present.
+    private func readRawRequest(from connection: NWConnection) async throws -> Data {
+        var buffer = Data()
+        let headerTerminator = Data("\r\n\r\n".utf8)
+
+        while !buffer.contains(headerTerminator) {
+            let chunk = try await receiveChunk(from: connection)
+            if chunk.isEmpty {
+                break
+            }
+            buffer.append(chunk)
+            // Guard against a client sending an enormous header block with no terminator.
+            if buffer.count > 1_048_576 {
+                throw HTTPProxyHandlerError.invalidRequest("Header block exceeds 1 MiB without terminator")
+            }
+        }
+
+        guard let terminatorRange = buffer.range(of: headerTerminator) else {
+            throw HTTPProxyHandlerError.invalidRequest("No \\r\\n\\r\\n header terminator found")
+        }
+
+        // Any bytes after the terminator that arrived in the same receive() call are
+        // the beginning of the body — keep them in the buffer.
+        let bodyStart = buffer[terminatorRange.upperBound...]
+        let headerBlock = buffer[..<terminatorRange.lowerBound]
+
+        // Parse Content-Length to know how many more body bytes to read.
+        let headerString = String(data: headerBlock, encoding: .utf8) ?? ""
+        let lines = headerString.components(separatedBy: "\r\n")
+        let contentLength: Int = lines.dropFirst().compactMap { line -> Int? in
+            let colonIdx = line.firstIndex(of: ":")
+            guard let idx = colonIdx else { return nil }
+            let name = line[..<idx].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+            guard name.lowercased() == "content-length" else { return nil }
+            return Int(value)
+        }.first ?? 0
+
+        var body = Data(bodyStart)
+        while body.count < contentLength {
+            let chunk = try await receiveChunk(from: connection)
+            if chunk.isEmpty { break }
+            body.append(chunk)
+        }
+
+        // Reassemble headers + terminator + body as a single Data blob for parseRequest.
+        var full = Data(headerBlock)
+        full.append(headerTerminator)
+        full.append(body)
+        return full
+    }
+
+    /// Parse an HTTP/1.1 request from raw bytes.
+    ///
+    /// Exposed as `internal` (not `private`) so unit tests can call it directly
+    /// with synthetic `Data` instead of requiring a real `NWConnection`.
+    static func parseRequest(from data: Data) throws -> ParsedHTTPRequest {
+        let headerTerminator = Data("\r\n\r\n".utf8)
+
+        guard let terminatorRange = data.range(of: headerTerminator) else {
+            throw HTTPProxyHandlerError.invalidRequest("No \\r\\n\\r\\n header terminator found")
+        }
+
+        let headerBlock = data[..<terminatorRange.lowerBound]
+        let body = data[terminatorRange.upperBound...]
+
+        guard let headerString = String(data: headerBlock, encoding: .utf8) else {
+            throw HTTPProxyHandlerError.invalidRequest("Headers are not valid UTF-8")
+        }
+
+        var lines = headerString.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else {
+            throw HTTPProxyHandlerError.invalidRequest("Empty request")
+        }
+        lines.removeFirst()
+
+        let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else {
+            throw HTTPProxyHandlerError.invalidRequest("Malformed request line: \(requestLine)")
+        }
+
+        let method = String(parts[0])
+        let path = String(parts[1])
+
+        var headers: [(name: String, value: String)] = []
+        for line in lines where !line.isEmpty {
+            guard let colonIdx = line.firstIndex(of: ":") else { continue }
+            let name = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            headers.append((name: name, value: value))
+        }
+
+        // Honor Content-Length: the body slice already has the correct length since
+        // readRawRequest read exactly contentLength bytes; here we just take what's present.
+        return ParsedHTTPRequest(method: method, path: path, headers: headers, body: Data(body))
+    }
+}
+
+// MARK: - URL request construction
+
+extension HTTPProxyHandler {
+
+    /// Build a `URLRequest` directed at the upstream feedBack server.
+    ///
+    /// Merges `request.path` (which may include a query string) onto `upstreamBaseURL`.
+    /// Strips hop-by-hop headers; forwards everything else verbatim.
+    ///
+    /// Exposed as `internal` so unit tests can verify the header-stripping and
+    /// URL-construction logic without a real network connection.
+    func buildURLRequest(from request: ParsedHTTPRequest) throws -> URLRequest {
+        guard var components = URLComponents(string: upstreamBaseURL.absoluteString) else {
+            throw HTTPProxyHandlerError.upstreamURLConstruction(
+                "Upstream base URL is not parseable: \(upstreamBaseURL)"
+            )
+        }
+
+        // Parse the request-target. A plain path like "/foo" yields a valid
+        // URLComponents with path="/foo" and nil query. A full-URL form (for
+        // absolute-form requests, rare in a proxied context) is also handled.
+        if let targetComponents = URLComponents(string: request.path) {
+            components.path = targetComponents.path.isEmpty ? "/" : targetComponents.path
+            components.query = targetComponents.query
+        } else {
+            // Fallback: treat the whole path as the percent-encoded path, no query.
+            components.path = request.path
+            components.query = nil
+        }
+
+        guard let url = components.url else {
+            throw HTTPProxyHandlerError.upstreamURLConstruction(
+                "Could not form URL from base \(upstreamBaseURL) and path \(request.path)"
+            )
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = request.method
+
+        // Hop-by-hop headers must not be forwarded; URLSession sets Host automatically.
+        let hopByHop: Set<String> = [
+            "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+            "te", "trailers", "transfer-encoding", "upgrade", "host",
+        ]
+
+        for header in request.headers {
+            guard !hopByHop.contains(header.name.lowercased()) else { continue }
+            urlRequest.setValue(header.value, forHTTPHeaderField: header.name)
+        }
+
+        if !request.body.isEmpty {
+            urlRequest.httpBody = request.body
+        }
+
+        return urlRequest
+    }
+}
+
+// MARK: - Response relay
+
+extension HTTPProxyHandler {
+
+    /// Forward `request` to upstream and stream the response back over `connection`.
+    ///
+    /// Relays status, headers, and body. If upstream provides a `Content-Length`,
+    /// it is forwarded verbatim and the body is streamed without accumulating it in
+    /// memory. If upstream provides no `Content-Length` (e.g. the SSE scan-status
+    /// endpoint), the body is relayed and the connection is closed when upstream
+    /// finishes — valid HTTP/1.1 "read until close" framing, consistent with
+    /// Task 4's one-request-per-connection design.
+    ///
+    /// URLSession de-chunks `Transfer-Encoding: chunked` responses transparently
+    /// (see PLAN.md Question H). `Transfer-Encoding` is never forwarded downstream.
+    private func relayResponse(
+        for request: URLRequest,
+        to connection: NWConnection,
+        urlSession: URLSession
+    ) async throws {
+        let (asyncBytes, response) = try await urlSession.bytes(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        // Build the response header block.
+        var headerData = Data()
+        let statusText = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
+        headerData.append(Data("HTTP/1.1 \(httpResponse.statusCode) \(statusText)\r\n".utf8))
+
+        // Headers to suppress in the downstream response.
+        // "transfer-encoding" is suppressed because URLSession de-chunks and reports
+        // the header value as "Identity" — forwarding that would mislead the client.
+        let suppressHeaders: Set<String> = ["transfer-encoding", "connection", "keep-alive"]
+
+        var hasContentLength = false
+        for (rawKey, rawValue) in httpResponse.allHeaderFields {
+            let key = "\(rawKey)"
+            let value = "\(rawValue)"
+            guard !suppressHeaders.contains(key.lowercased()) else { continue }
+            headerData.append(Data("\(key): \(value)\r\n".utf8))
+            if key.lowercased() == "content-length" {
+                hasContentLength = true
+            }
+        }
+
+        if !hasContentLength {
+            // No Content-Length from upstream: signal client-reads-until-close framing.
+            headerData.append(Data("Connection: close\r\n".utf8))
+        }
+
+        headerData.append(Data("\r\n".utf8))
+        try await send(data: headerData, to: connection)
+
+        // Stream the body in 64 KiB chunks to avoid buffering large responses
+        // (stems, album art) in memory. URLSession's AsyncBytes yields one byte at
+        // a time; the 64 KiB threshold means large files are flushed in ~N/65536
+        // round-trips to NWConnection rather than one flush per byte.
+        var chunk = Data()
+        chunk.reserveCapacity(65536)
+
+        for try await byte in asyncBytes {
+            chunk.append(byte)
+            if chunk.count >= 65536 {
+                try await send(data: chunk, to: connection)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+
+        if !chunk.isEmpty {
+            try await send(data: chunk, to: connection)
+        }
+    }
+}
+
+// MARK: - NWConnection helpers
+
+extension HTTPProxyHandler {
+
+    /// Receive one chunk of data from `connection` (up to 64 KiB).
+    ///
+    /// Returns an empty `Data` on EOF (connection closed cleanly by the remote).
+    private func receiveChunk(from connection: NWConnection) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+                data, _, isComplete, error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else {
+                    // isComplete == true with no data = clean EOF.
+                    continuation.resume(returning: Data())
+                }
+            }
+        }
+    }
+
+    /// Write `data` to `connection`, waiting for the send to be processed.
+    private func send(data: Data, to connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    /// Write a minimal HTTP error response to `connection`.
+    ///
+    /// Errors here (e.g. the connection was already dropped) are silently swallowed —
+    /// there is nothing to do if the error-response write itself fails.
+    private func writeErrorResponse(to connection: NWConnection, status: Int, message: String) async {
+        let body = Data(message.utf8)
+        var response = Data()
+        let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
+        response.append(Data("HTTP/1.1 \(status) \(statusText)\r\n".utf8))
+        response.append(Data("Content-Type: text/plain; charset=utf-8\r\n".utf8))
+        response.append(Data("Content-Length: \(body.count)\r\n".utf8))
+        response.append(Data("Connection: close\r\n".utf8))
+        response.append(Data("\r\n".utf8))
+        response.append(body)
+        try? await send(data: response, to: connection)
+    }
+}
+
+// MARK: - Data helper
+
+private extension Data {
+    /// Returns true if the receiver contains `sequence` as a contiguous subsequence.
+    func contains(_ sequence: Data) -> Bool {
+        range(of: sequence) != nil
+    }
+}
