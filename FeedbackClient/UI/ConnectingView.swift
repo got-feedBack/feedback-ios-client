@@ -135,7 +135,9 @@ struct ConnectingView: View {
         // is ready in practice before WebKit makes its first request.
         let wv = WKWebView(frame: .zero, configuration: makeFeedbackWebViewConfiguration())
         let del = FeedbackUIDelegate()
-        let nav = FeedbackNavigationDelegate()
+        let nav = FeedbackNavigationDelegate(onFailure: { message in
+            state = .failed(message)
+        })
         wv.uiDelegate = del
         wv.navigationDelegate = nav
         webView = wv
@@ -158,7 +160,8 @@ struct ConnectingView: View {
 
 // MARK: - WKNavigationDelegate
 
-/// Handles the WebKit server-trust challenge for the app's self-signed certificate.
+/// Handles the WebKit server-trust challenge for the app's self-signed certificate, and
+/// reports navigation failures back to the caller via `onFailure`.
 ///
 /// `limitsNavigationsToAppBoundDomains = true` permits navigations to `localhost`
 /// (listed in `WKAppBoundDomains`), but WebKit still raises a server-trust challenge
@@ -168,6 +171,19 @@ struct ConnectingView: View {
 /// Trust is granted **only** to the certificate produced by `IdentityProvisioner` — not
 /// a blanket accept-all handler. Any other certificate at localhost:8443 is rejected.
 final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
+
+    /// Invoked with a human-readable message when a navigation fails.
+    ///
+    /// `WKNavigationDelegate` callbacks are documented by Apple as always delivered on
+    /// the main thread/run loop, so this closure may update `@MainActor`-isolated SwiftUI
+    /// state (e.g. `ConnectingView`'s `state`) directly — no `await MainActor.run` hop is
+    /// needed here, unlike the `NWConnection`/`NWListener` callbacks elsewhere in this
+    /// codebase that fire on an internal Network.framework queue (see CLAUDE.md pitfall #3).
+    private let onFailure: (String) -> Void
+
+    init(onFailure: @escaping (String) -> Void) {
+        self.onFailure = onFailure
+    }
 
     // The ObjC selector `didReceiveAuthenticationChallenge:completionHandler:` is bridged to
     // Swift as the async `webView(_:respondTo:)` via WK_SWIFT_ASYNC_NAME. Implementing the
@@ -216,9 +232,10 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        // Logged for Task 7 Question C diagnostics.
-        // Phase 5 Task 2 will surface navigation errors as actionable UI.
+        // Logged for diagnostics, and surfaced to ConnectingView's .failed state so
+        // navigation failures are visible during testing instead of a silent blank page.
         print("[FeedbackNavigationDelegate] provisional navigation failed: \(error)")
+        onFailure(error.localizedDescription)
     }
 }
 
