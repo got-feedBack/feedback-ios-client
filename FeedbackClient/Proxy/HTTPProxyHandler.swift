@@ -270,14 +270,25 @@ extension HTTPProxyHandler {
 
 extension HTTPProxyHandler {
 
-    /// Forward `request` to upstream and stream the response back over `connection`.
+    /// Forward `request` to upstream and relay the response back over `connection`.
     ///
-    /// Relays status, headers, and body. If upstream provides a `Content-Length`,
-    /// it is forwarded verbatim and the body is streamed without accumulating it in
-    /// memory. If upstream provides no `Content-Length` (e.g. the SSE scan-status
-    /// endpoint), the body is relayed and the connection is closed when upstream
-    /// finishes — valid HTTP/1.1 "read until close" framing, consistent with
-    /// Task 4's one-request-per-connection design.
+    /// Uses `URLSession.data(for:)` to load the full upstream body before writing
+    /// any bytes to the client. This avoids the per-byte async overhead of
+    /// `URLSession.bytes(for:)` (which was causing multi-second stalls on large OGG
+    /// stem files). The trade-off is buffering the full body in memory; this is
+    /// acceptable because WKWebView buffers audio anyway, and for the other response
+    /// types this proxy handles (JSON, album art, static assets) the bodies are small.
+    ///
+    /// `Content-Length` is always rewritten to `body.count` rather than forwarded
+    /// verbatim, because `data(for:)` transparently decompresses gzip/br-encoded
+    /// bodies, which makes the upstream `Content-Length` stale when the server uses
+    /// content encoding. `Content-Encoding` is suppressed for the same reason.
+    ///
+    /// `Connection: close` is always appended. This proxy handles one request per
+    /// NWConnection; without an explicit close signal the browser may attempt to
+    /// pipeline a second request on the same connection before our `defer { cancel() }`
+    /// fires, causing that request's bytes to land on a closing connection and be
+    /// silently dropped.
     ///
     /// URLSession de-chunks `Transfer-Encoding: chunked` responses transparently
     /// (see PLAN.md Question H). `Transfer-Encoding` is never forwarded downstream.
@@ -286,10 +297,40 @@ extension HTTPProxyHandler {
         to connection: NWConnection,
         urlSession: URLSession
     ) async throws {
-        let (asyncBytes, response) = try await urlSession.bytes(for: request)
+        // OGG stems are transcoded to WAV (see below). stb_vorbis requires
+        // the complete OGG bitstream — a partial range response cannot be
+        // decoded. Strip Range so upstream returns a full 200 body.
+        let pathIsOGG = request.url?.pathExtension.lowercased() == "ogg"
+        let upstreamRequest: URLRequest
+        if pathIsOGG {
+            var r = request
+            r.setValue(nil, forHTTPHeaderField: "Range")
+            upstreamRequest = r
+        } else {
+            upstreamRequest = request
+        }
+        let (body, response) = try await urlSession.data(for: upstreamRequest)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
+        }
+
+        // Transcode OGG Vorbis → WAV for iOS WKWebView compatibility.
+        // WKWebView does not support OGG Vorbis; stb_vorbis decodes to PCM
+        // and we re-frame as WAV (RIFF/PCM), which iOS supports natively.
+        // Falls through to the raw OGG body on decode error or if the body
+        // exceeds OGGDecoder.maxInputBytes (serves unplayable audio rather
+        // than crashing).
+        let mimeIsOGG = ((httpResponse.allHeaderFields["Content-Type"] as? String) ?? "")
+            .lowercased().contains("ogg")
+        let overrideContentType: String?
+        let finalBody: Data
+        if (pathIsOGG || mimeIsOGG), let wav = OGGDecoder.decodeToWAV(body) {
+            finalBody = wav
+            overrideContentType = "audio/wav"
+        } else {
+            finalBody = body
+            overrideContentType = nil
         }
 
         // Build the response header block.
@@ -297,47 +338,44 @@ extension HTTPProxyHandler {
         let statusText = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
         headerData.append(Data("HTTP/1.1 \(httpResponse.statusCode) \(statusText)\r\n".utf8))
 
-        // Headers to suppress in the downstream response.
-        // "transfer-encoding" is suppressed because URLSession de-chunks and reports
-        // the header value as "Identity" — forwarding that would mislead the client.
-        let suppressHeaders: Set<String> = ["transfer-encoding", "connection", "keep-alive"]
+        // Headers suppressed in the downstream response:
+        // - "transfer-encoding": URLSession de-chunks; forwarding "Identity" misleads the client.
+        // - "content-encoding": URLSession decompresses transparently; the upstream Content-Length
+        //   reflects the encoded size, not the decompressed body we actually relay.
+        // - "content-length": rewritten below using finalBody.count so the length is always accurate.
+        // - "connection", "keep-alive": hop-by-hop; replaced by our own Connection: close below.
+        // - "content-type": suppressed when transcoding OGG→WAV so we can inject the correct type.
+        var suppressHeaders: Set<String> = [
+            "transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive",
+        ]
+        if overrideContentType != nil { suppressHeaders.insert("content-type") }
 
-        var hasContentLength = false
         for (rawKey, rawValue) in httpResponse.allHeaderFields {
             let key = "\(rawKey)"
             let value = "\(rawValue)"
             guard !suppressHeaders.contains(key.lowercased()) else { continue }
             headerData.append(Data("\(key): \(value)\r\n".utf8))
-            if key.lowercased() == "content-length" {
-                hasContentLength = true
-            }
         }
 
-        if !hasContentLength {
-            // No Content-Length from upstream: signal client-reads-until-close framing.
-            headerData.append(Data("Connection: close\r\n".utf8))
+        if let ct = overrideContentType {
+            headerData.append(Data("Content-Type: \(ct)\r\n".utf8))
         }
-
+        // Always add accurate Content-Length (finalBody.count) and Connection: close.
+        headerData.append(Data("Content-Length: \(finalBody.count)\r\n".utf8))
+        headerData.append(Data("Connection: close\r\n".utf8))
         headerData.append(Data("\r\n".utf8))
         try await send(data: headerData, to: connection)
 
-        // Stream the body in 64 KiB chunks to avoid buffering large responses
-        // (stems, album art) in memory. URLSession's AsyncBytes yields one byte at
-        // a time; the 64 KiB threshold means large files are flushed in ~N/65536
-        // round-trips to NWConnection rather than one flush per byte.
-        var chunk = Data()
-        chunk.reserveCapacity(65536)
-
-        for try await byte in asyncBytes {
-            chunk.append(byte)
-            if chunk.count >= 65536 {
-                try await send(data: chunk, to: connection)
-                chunk.removeAll(keepingCapacity: true)
-            }
-        }
-
-        if !chunk.isEmpty {
-            try await send(data: chunk, to: connection)
+        // Relay the body in 64 KiB chunks. data(for:) has already buffered the full
+        // response; chunking avoids passing a single very-large Data to NWConnection.
+        var offset = finalBody.startIndex
+        while offset < finalBody.endIndex {
+            let chunkEnd = finalBody.index(
+                offset,
+                offsetBy: min(65536, finalBody.distance(from: offset, to: finalBody.endIndex))
+            )
+            try await send(data: finalBody[offset..<chunkEnd], to: connection)
+            offset = chunkEnd
         }
     }
 }

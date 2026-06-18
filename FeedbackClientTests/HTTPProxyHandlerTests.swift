@@ -402,8 +402,11 @@ final class HTTPProxyHandlerTests: XCTestCase {
 
     func testRelayResponseWithoutContentLength() async throws {
         // Simulates the SSE scan-status endpoint: no Content-Length from upstream.
-        // The handler must add Connection: close and relay the body without adding
-        // any length framing.
+        // data(for:) buffers the full body before writing; the handler always adds
+        // Content-Length: body.count (accurate after buffering) and Connection: close.
+        // The browser receives a complete response rather than a live SSE feed; this
+        // is acceptable because feedBack's startup-status stream completes quickly
+        // when the server is already running (the normal integration scenario).
         let responseBody = Data("data: scanning\n\n".utf8)
         MockURLProtocol.handler = { _ in
             let response = try XCTUnwrap(HTTPURLResponse(
@@ -429,9 +432,9 @@ final class HTTPProxyHandlerTests: XCTestCase {
         let responseStr = String(data: response, encoding: .utf8) ?? ""
 
         XCTAssertTrue(responseStr.hasPrefix("HTTP/1.1 200"))
-        XCTAssertFalse(
-            responseStr.lowercased().contains("content-length:"),
-            "Must not add Content-Length when upstream did not provide one"
+        XCTAssertTrue(
+            responseStr.lowercased().contains("content-length: \(responseBody.count)"),
+            "Must add Content-Length equal to the buffered body size"
         )
         XCTAssertFalse(
             responseStr.lowercased().contains("transfer-encoding:"),
@@ -439,7 +442,7 @@ final class HTTPProxyHandlerTests: XCTestCase {
         )
         XCTAssertTrue(
             responseStr.lowercased().contains("connection: close"),
-            "Must add Connection: close for length-unframed relay"
+            "Must add Connection: close"
         )
         XCTAssertTrue(responseStr.hasSuffix("data: scanning\n\n"), "Body must be relayed intact")
     }
