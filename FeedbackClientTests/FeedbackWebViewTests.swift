@@ -9,10 +9,15 @@ final class FeedbackWebViewTests: XCTestCase {
 
     // MARK: - Configuration tests
 
+    // Phase 3 (branch phase-3/cdn-access, commit ac1a767) intentionally removed
+    // `limitsNavigationsToAppBoundDomains = true` so that WKWebView can reach CDN
+    // hosts used by feedBack plugins (alphaTab, Google Fonts). The property now
+    // holds its WebKit default of `false`. This test guards against accidentally
+    // re-enabling the restriction, which would silently break all CDN subresource loads.
     @MainActor
     func testLimitsNavigationsToAppBoundDomains() {
         let config = makeFeedbackWebViewConfiguration()
-        XCTAssertTrue(config.limitsNavigationsToAppBoundDomains)
+        XCTAssertFalse(config.limitsNavigationsToAppBoundDomains)
     }
 
     // MARK: - WKUIDelegate tests
