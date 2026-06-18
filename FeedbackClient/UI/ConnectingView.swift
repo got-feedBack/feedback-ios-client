@@ -193,7 +193,12 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         _ webView: WKWebView,
         respondTo challenge: URLAuthenticationChallenge
     ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        // Only intercept server-trust challenges for our localhost proxy.
+        // External hosts (CDNs, Google Fonts, plugin APIs) must go through
+        // standard system certificate validation — cancelling them here was
+        // silently breaking all CDN subresource loads (alphaTab, fonts, etc.).
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              challenge.protectionSpace.host == "localhost",
               let serverTrust = challenge.protectionSpace.serverTrust else {
             return (.performDefaultHandling, nil)
         }
