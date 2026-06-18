@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import WebKit
 
 /// Settings screen for entering and persisting the feedBack server address.
 ///
@@ -42,6 +43,9 @@ struct SettingsView: View {
     /// Phase 1 placeholder — used to trigger navigation to `ConnectingView`.
     /// Phase 2 will replace this with actual proxy and WKWebView logic.
     @State private var isConnected: Bool = false
+
+    /// Flips to `true` for 1.5 s after a cache clear to show confirmation feedback.
+    @State private var cacheCleared = false
     
     /// Browses the local network for candidate feedBack servers via Bonjour.
     @StateObject private var browser = BonjourBrowser()
@@ -126,6 +130,17 @@ struct SettingsView: View {
                     .disabled(!canConnect)
                     .accessibilityLabel("Connect to server")
                 }
+
+                Section {
+                    Button(cacheCleared ? "Cache Cleared" : "Clear Web Cache") {
+                        clearCache()
+                    }
+                    .foregroundStyle(cacheCleared ? .secondary : .primary)
+                    .disabled(cacheCleared)
+                    .accessibilityLabel("Clear web cache")
+                } footer: {
+                    Text("Clears WebKit's HTTP cache and the proxy's URLSession cache. Useful when the feedBack server has been updated and the app is still serving stale content.")
+                }
             }
             .navigationTitle("fee[dB]ack")
             .navigationDestination(isPresented: $isConnected) {
@@ -137,6 +152,24 @@ struct SettingsView: View {
             .onDisappear {
                 browser.stop()
             }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func clearCache() {
+        let types: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { }
+        URLCache.shared.removeAllCachedResponses()
+        cacheCleared = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            cacheCleared = false
         }
     }
 }
