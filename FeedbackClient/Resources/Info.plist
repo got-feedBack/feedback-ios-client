@@ -42,9 +42,5 @@
 	<string>fee[dB]ack needs local network access to discover and connect to the feedBack server on your Wi-Fi network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>fee[dB]ack needs microphone access for live note detection.</string>
-	<key>WKAppBoundDomains</key>
-	<array>
-		<string>localhost</string>
-	</array>
 </dict>
 </plist>

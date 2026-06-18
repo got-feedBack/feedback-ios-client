@@ -5,10 +5,11 @@ import WebKit
 
 /// Returns a `WKWebViewConfiguration` suitable for hosting the feedBack web UI.
 ///
-/// Sets `limitsNavigationsToAppBoundDomains = true` to restrict navigations to
-/// domains declared in `WKAppBoundDomains` in Info.plist. Task 7 will add the
-/// `https://localhost:8443` load; `localhost` must be listed under `WKAppBoundDomains`
-/// in Info.plist before that navigation is wired up.
+/// `limitsNavigationsToAppBoundDomains` is intentionally NOT set. That flag, combined
+/// with `WKAppBoundDomains`, restricts subresource loading to listed domains — blocking
+/// CDN assets that feedBack plugins load (alphaTab from jsdelivr, Google Fonts, etc.).
+/// The feedBack UI is a SPA that naturally stays on `localhost:8443`; no navigation
+/// guard is needed. The `WKAppBoundDomains` key has been removed from Info.plist.
 ///
 /// JavaScript is enabled by default in `WKWebView` and is not set explicitly here.
 /// `WKPreferences.javaScriptEnabled` is deprecated since iOS 14; its replacement,
@@ -18,7 +19,6 @@ import WebKit
 @MainActor
 func makeFeedbackWebViewConfiguration() -> WKWebViewConfiguration {
     let config = WKWebViewConfiguration()
-    config.limitsNavigationsToAppBoundDomains = true
     return config
 }
 
