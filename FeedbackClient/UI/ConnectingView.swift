@@ -10,7 +10,7 @@ import Security
 /// Shown when the user taps "Connect" in `SettingsView`. Three states:
 /// - **connecting**: spinner while the local HTTPS proxy is initialising.
 /// - **ready**: feedBack UI in a full-screen `WKWebView`; navigation bar hidden.
-/// - **failed**: error description with a "Go Back" button for user-actionable recovery.
+/// - **failed**: error description with "Go Back" and "Try Again" buttons.
 struct ConnectingView: View {
 
     // MARK: - Input
@@ -42,6 +42,10 @@ struct ConnectingView: View {
 
     /// Bridges CoreMIDI/CoreBluetooth events into the WKWebView JS context.
     @State private var midiBridge: MIDIWebBridge? = nil
+
+    /// Incrementing this triggers `.task(id:)` to cancel the current session task and
+    /// restart, implementing the "Try Again" reconnect flow without view dismissal.
+    @State private var reconnectID = 0
 
     @Environment(\.dismiss) private var dismiss
 
@@ -79,10 +83,16 @@ struct ConnectingView: View {
                         .font(.body)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
-                    Button("Go Back") {
-                        dismiss()
+                    HStack(spacing: 16) {
+                        Button("Go Back") {
+                            dismiss()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Try Again") {
+                            reconnectID += 1
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.bordered)
                 }
                 .padding()
             }
@@ -90,7 +100,10 @@ struct ConnectingView: View {
         .navigationTitle(titleForState)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(toolbarVisibilityForState, for: .navigationBar)
-        .task {
+        .task(id: reconnectID) {
+            // When reconnectID changes, SwiftUI cancels the previous task automatically,
+            // then starts a fresh one here. startSession() stops any live ProxySession
+            // before binding a new NWListener on port 8443.
             await startSession()
         }
         .onDisappear {
@@ -121,6 +134,22 @@ struct ConnectingView: View {
     // MARK: - Session lifecycle
 
     private func startSession() async {
+        // Stop and clear any existing session before starting a fresh one.
+        // Capture references before niling so onDisappear's Task doesn't double-stop.
+        let oldSession = session
+        let oldBridge = midiBridge
+        session = nil
+        webView = nil
+        uiDelegate = nil
+        navDelegate = nil
+        midiBridge = nil
+        state = .connecting
+
+        oldBridge?.stop()
+        if let old = oldSession {
+            await old.stop()
+        }
+
         guard let upstreamURL = config.baseURL else {
             // ConnectingView is only reachable via SettingsView when config.isValid is true,
             // so a nil baseURL here is a logic error — surface it rather than crashing.
@@ -140,9 +169,13 @@ struct ConnectingView: View {
         let bridge = MIDIWebBridge()
         let wv = WKWebView(frame: .zero, configuration: makeFeedbackWebViewConfiguration(midiBridge: bridge))
         let del = FeedbackUIDelegate()
-        let nav = FeedbackNavigationDelegate(onFailure: { message in
-            state = .failed(message)
-        })
+        let nav = FeedbackNavigationDelegate(
+            host: config.host,
+            port: config.port,
+            onFailure: { message in
+                state = .failed(message)
+            }
+        )
         wv.uiDelegate = del
         wv.navigationDelegate = nav
         webView = wv
@@ -157,10 +190,12 @@ struct ConnectingView: View {
         wv.load(URLRequest(url: URL(string: "https://localhost:8443")!))
 
         do {
-            // Blocks until stop() is called from onDisappear or the enclosing Task is cancelled.
+            // Blocks until stop() is called from onDisappear, the enclosing Task is
+            // cancelled (reconnectID changed), or the listener errors.
             try await ps.start()
         } catch {
             // IdentityProvisionerError or LocalHTTPSServerError from proxy setup.
+            // These are non-recoverable without investigating the device Keychain.
             state = .failed(error.localizedDescription)
         }
     }
@@ -168,8 +203,9 @@ struct ConnectingView: View {
 
 // MARK: - WKNavigationDelegate
 
-/// Handles the WebKit server-trust challenge for the app's self-signed certificate, and
-/// reports navigation failures back to the caller via `onFailure`.
+/// Handles the WebKit server-trust challenge for the app's self-signed certificate,
+/// intercepts upstream proxy errors (502/503) to show actionable native UI, and
+/// reports all other navigation failures back to the caller via `onFailure`.
 ///
 /// `limitsNavigationsToAppBoundDomains = true` permits navigations to `localhost`
 /// (listed in `WKAppBoundDomains`), but WebKit still raises a server-trust challenge
@@ -189,7 +225,13 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
     /// codebase that fire on an internal Network.framework queue (see CLAUDE.md pitfall #3).
     private let onFailure: (String) -> Void
 
-    init(onFailure: @escaping (String) -> Void) {
+    /// Included in user-facing error messages so the user can identify which host failed.
+    private let host: String
+    private let port: Int
+
+    init(host: String, port: Int, onFailure: @escaping (String) -> Void) {
+        self.host = host
+        self.port = port
         self.onFailure = onFailure
     }
 
@@ -240,6 +282,27 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// Intercept 502/503 responses from the local proxy and convert them to native
+    /// error UI instead of letting WKWebView render the raw error body.
+    ///
+    /// Only localhost responses are intercepted; external CDN/plugin traffic is allowed
+    /// through normally. The `X-Proxy-Error-Code` header (set by `HTTPProxyHandler`) is
+    /// used to produce a message specific to the underlying URLError (refused, timeout, etc.).
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        guard let http = navigationResponse.response as? HTTPURLResponse,
+              (http.statusCode == 502 || http.statusCode == 503),
+              navigationResponse.response.url?.host == "localhost" else {
+            return .allow
+        }
+        let rawCode = http.value(forHTTPHeaderField: "X-Proxy-Error-Code").flatMap(Int.init)
+        let code = rawCode.map { URLError.Code(rawValue: $0) }
+        onFailure(friendlyUpstreamMessage(for: code ?? nil))
+        return .cancel
+    }
+
     func webView(
         _ webView: WKWebView,
         didFailProvisionalNavigation navigation: WKNavigation!,
@@ -248,7 +311,31 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         // Logged for diagnostics, and surfaced to ConnectingView's .failed state so
         // navigation failures are visible during testing instead of a silent blank page.
         print("[FeedbackNavigationDelegate] provisional navigation failed: \(error)")
-        onFailure(error.localizedDescription)
+        let code = (error as? URLError).map { $0.code }
+        onFailure(friendlyUpstreamMessage(for: code))
+    }
+
+    // MARK: - Error message helper
+
+    /// Map a `URLError.Code` to a message the user can act on.
+    ///
+    /// Called both from `decidePolicyFor` (proxy 502, code from response header) and
+    /// `didFailProvisionalNavigation` (network failure before a response was received).
+    private func friendlyUpstreamMessage(for code: URLError.Code?) -> String {
+        switch code {
+        case .cannotConnectToHost:
+            return "Cannot connect to feedBack at \(host):\(port). Check that the address and port are correct, then tap Try Again."
+        case .timedOut:
+            return "feedBack at \(host):\(port) is not responding. Check that the server is running, then tap Try Again."
+        case .networkConnectionLost:
+            return "The connection to feedBack was lost. Tap Try Again to reconnect."
+        case .notConnectedToInternet:
+            return "No network connection. Connect to Wi-Fi and tap Try Again."
+        case nil:
+            return "Cannot reach feedBack at \(host):\(port). Check the server address and tap Try Again."
+        default:
+            return "Cannot reach feedBack at \(host):\(port) (error \(code!.rawValue)). Check the server address and tap Try Again."
+        }
     }
 }
 

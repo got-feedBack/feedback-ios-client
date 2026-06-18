@@ -73,9 +73,13 @@ struct HTTPProxyHandler {
             let rawRequest = try await readRawRequest(from: connection)
             try await processRequest(rawRequest, on: connection, urlSession: urlSession)
         } catch let error as HTTPProxyHandlerError {
-            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription ?? "\(error)")
+            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription)
         } catch {
-            await writeErrorResponse(to: connection, status: 502, message: error.localizedDescription)
+            await writeErrorResponse(
+                to: connection, status: 502,
+                message: error.localizedDescription,
+                urlErrorCode: (error as? URLError)?.code.rawValue
+            )
         }
     }
 
@@ -91,9 +95,13 @@ struct HTTPProxyHandler {
         do {
             try await processRequest(rawRequest, on: connection, urlSession: urlSession)
         } catch let error as HTTPProxyHandlerError {
-            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription ?? "\(error)")
+            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription)
         } catch {
-            await writeErrorResponse(to: connection, status: 502, message: error.localizedDescription)
+            await writeErrorResponse(
+                to: connection, status: 502,
+                message: error.localizedDescription,
+                urlErrorCode: (error as? URLError)?.code.rawValue
+            )
         }
     }
 
@@ -418,14 +426,26 @@ extension HTTPProxyHandler {
 
     /// Write a minimal HTTP error response to `connection`.
     ///
+    /// When `urlErrorCode` is provided it is emitted as `X-Proxy-Error-Code` so the
+    /// WKWebView layer (`FeedbackNavigationDelegate.decidePolicyFor`) can classify the
+    /// failure and show a friendly message instead of the raw 502 body.
+    ///
     /// Errors here (e.g. the connection was already dropped) are silently swallowed —
     /// there is nothing to do if the error-response write itself fails.
-    private func writeErrorResponse(to connection: NWConnection, status: Int, message: String) async {
+    private func writeErrorResponse(
+        to connection: NWConnection,
+        status: Int,
+        message: String,
+        urlErrorCode: Int? = nil
+    ) async {
         let body = Data(message.utf8)
         var response = Data()
         let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
         response.append(Data("HTTP/1.1 \(status) \(statusText)\r\n".utf8))
         response.append(Data("Content-Type: text/plain; charset=utf-8\r\n".utf8))
+        if let code = urlErrorCode {
+            response.append(Data("X-Proxy-Error-Code: \(code)\r\n".utf8))
+        }
         response.append(Data("Content-Length: \(body.count)\r\n".utf8))
         response.append(Data("Connection: close\r\n".utf8))
         response.append(Data("\r\n".utf8))
