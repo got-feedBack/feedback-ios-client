@@ -40,6 +40,9 @@ struct ConnectingView: View {
     /// Handles the server-trust challenge for the self-signed cert at localhost:8443.
     @State private var navDelegate: FeedbackNavigationDelegate? = nil
 
+    /// Bridges CoreMIDI/CoreBluetooth events into the WKWebView JS context.
+    @State private var midiBridge: MIDIWebBridge? = nil
+
     @Environment(\.dismiss) private var dismiss
 
     // MARK: - Body
@@ -96,6 +99,7 @@ struct ConnectingView: View {
             // but stop() ensures LocalHTTPSServer is gracefully shut down either way.
             let ps = session
             Task { await ps?.stop() }
+            midiBridge?.stop()
         }
     }
 
@@ -133,7 +137,8 @@ struct ConnectingView: View {
         // NWListener binds loopback in microseconds; the WebView's first TCP connection
         // attempt is delayed by at least one SwiftUI render cycle (~16 ms), so the listener
         // is ready in practice before WebKit makes its first request.
-        let wv = WKWebView(frame: .zero, configuration: makeFeedbackWebViewConfiguration())
+        let bridge = MIDIWebBridge()
+        let wv = WKWebView(frame: .zero, configuration: makeFeedbackWebViewConfiguration(midiBridge: bridge))
         let del = FeedbackUIDelegate()
         let nav = FeedbackNavigationDelegate(onFailure: { message in
             state = .failed(message)
@@ -143,6 +148,9 @@ struct ConnectingView: View {
         webView = wv
         uiDelegate = del
         navDelegate = nav
+        midiBridge = bridge
+        bridge.attach(to: wv)
+        bridge.start()
         state = .ready
 
         // SAFETY: compile-time string constant — always a valid URL.

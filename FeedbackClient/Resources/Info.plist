@@ -38,9 +38,22 @@
 		<string>UIInterfaceOrientationPortrait</string>
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<!-- The proxy forwards HTTP requests to the feedBack server on the LAN (http://<ip>:8000).
+		     ATS blocks URLSession HTTP to arbitrary IPs by default; NSAllowsArbitraryLoads is
+		     required because the server address is user-supplied and cannot be listed in
+		     NSExceptionDomains. Revisit before App Store submission. -->
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>fee[dB]ack needs local network access to discover and connect to the feedBack server on your Wi-Fi network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>fee[dB]ack needs microphone access for live note detection.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>fee[dB]ack uses Bluetooth to connect BLE MIDI keyboards and controllers.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>fee[dB]ack uses Bluetooth to connect BLE MIDI keyboards and controllers.</string>
 </dict>
 </plist>

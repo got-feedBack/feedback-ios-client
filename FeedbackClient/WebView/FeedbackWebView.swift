@@ -3,23 +3,37 @@
 
 import WebKit
 
-/// Returns a `WKWebViewConfiguration` suitable for hosting the feedBack web UI.
+/// Returns a `WKWebViewConfiguration` with the MIDI shim pre-installed.
 ///
-/// `limitsNavigationsToAppBoundDomains` is intentionally NOT set. That flag, combined
-/// with `WKAppBoundDomains`, restricts subresource loading to listed domains — blocking
-/// CDN assets that feedBack plugins load (alphaTab from jsdelivr, Google Fonts, etc.).
-/// The feedBack UI is a SPA that naturally stays on `localhost:8443`; no navigation
-/// guard is needed. The `WKAppBoundDomains` key has been removed from Info.plist.
-///
-/// JavaScript is enabled by default in `WKWebView` and is not set explicitly here.
-/// `WKPreferences.javaScriptEnabled` is deprecated since iOS 14; its replacement,
-/// `WKWebpagePreferences.allowsContentJavaScript`, defaults to `true` and is set
-/// per-navigation by WebKit. Relying on the default avoids both the deprecated API
-/// and the need for a `WKNavigationDelegate` at this stage.
+/// Pass a `MIDIWebBridge` to register it as both the `WKScriptMessageHandler`
+/// for the `midiEvent` channel and the message consumer for native → JS dispatch.
 @MainActor
-func makeFeedbackWebViewConfiguration() -> WKWebViewConfiguration {
+func makeFeedbackWebViewConfiguration(midiBridge: MIDIWebBridge? = nil) -> WKWebViewConfiguration {
     let config = WKWebViewConfiguration()
+    installMIDIShim(into: config, midiBridge: midiBridge)
     return config
+}
+
+@MainActor
+private func installMIDIShim(into config: WKWebViewConfiguration, midiBridge: MIDIWebBridge?) {
+    guard let url = Bundle.main.url(forResource: "MIDIShim", withExtension: "js"),
+          let source = try? String(contentsOf: url, encoding: .utf8) else { return }
+    let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    config.userContentController.addUserScript(script)
+    if let bridge = midiBridge {
+        // WKScriptMessageHandler retains its handler strongly; use WeakMessageHandler
+        // to break the cycle between WKUserContentController and MIDIWebBridge.
+        config.userContentController.add(WeakMessageHandler(target: bridge), name: "midiEvent")
+    }
+}
+
+/// Trampoline that prevents `WKUserContentController` from retaining `MIDIWebBridge` strongly.
+private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: MIDIWebBridge?
+    init(target: MIDIWebBridge) { self.target = target }
+    func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(ucc, didReceive: message)
+    }
 }
 
 /// `WKUIDelegate` that grants microphone access to all origins in the feedBack WebView.
