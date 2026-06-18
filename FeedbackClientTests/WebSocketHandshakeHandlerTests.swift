@@ -168,6 +168,7 @@ final class WebSocketHandshakeHandlerTests: XCTestCase {
     func testParseHandshakeRequestSuccess() throws {
         let raw = "GET /ws/highway/test.sloppak HTTP/1.1\r\nHost: localhost:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         let request = try WebSocketHandshakeHandler.parseHandshakeRequest(Data(raw.utf8))
+        XCTAssertEqual(request.path, "/ws/highway/test.sloppak")
         XCTAssertEqual(request.key, "dGhlIHNhbXBsZSBub25jZQ==")
     }
 

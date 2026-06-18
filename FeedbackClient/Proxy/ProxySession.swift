@@ -18,6 +18,7 @@ import Network
 /// locking — the pattern `LocalHTTPSServer` itself follows.
 actor ProxySession {
 
+    private let upstreamBaseURL: URL
     private let handler: HTTPProxyHandler
     private let urlSession: URLSession
     private var server: LocalHTTPSServer?
@@ -29,9 +30,10 @@ actor ProxySession {
     ///     Matches the non-nil value of `ServerConfig.baseURL`; the caller must unwrap
     ///     and validate before constructing `ProxySession` — same convention as
     ///     `HTTPProxyHandler.init(upstreamBaseURL:)`.
-    ///   - urlSession: `URLSession` used for upstream HTTP requests. Defaults to `.shared`.
-    ///     Inject a session backed by `MockURLProtocol` in tests.
+    ///   - urlSession: `URLSession` used for upstream HTTP and WebSocket connections.
+    ///     Defaults to `.shared`. Inject a session backed by `MockURLProtocol` in tests.
     init(upstreamBaseURL: URL, urlSession: URLSession = .shared) {
+        self.upstreamBaseURL = upstreamBaseURL
         handler = HTTPProxyHandler(upstreamBaseURL: upstreamBaseURL)
         self.urlSession = urlSession
     }
@@ -66,6 +68,7 @@ actor ProxySession {
 
         // Hoist isolated properties to local Sendable bindings before the TaskGroup so
         // the addTask closure captures only Sendable values (Swift 6 region isolation).
+        let upstreamURL = self.upstreamBaseURL
         let handler = self.handler
         let session = self.urlSession
         let wsHandler = WebSocketHandshakeHandler()
@@ -87,7 +90,12 @@ actor ProxySession {
                         return
                     }
                     if WebSocketHandshakeHandler.isWebSocketUpgrade(rawRequest) {
-                        await wsHandler.handle(connection, rawRequest: rawRequest)
+                        if let req = await wsHandler.handle(connection, rawRequest: rawRequest) {
+                            await WebSocketProxyHandler(upstreamBaseURL: upstreamURL)
+                                .relay(connection, path: req.path, urlSession: session)
+                            connection.cancel()
+                        }
+                        // nil → handle() already sent 400 and cancelled the connection.
                     } else {
                         await handler.handle(connection, rawRequest: rawRequest, urlSession: session)
                     }

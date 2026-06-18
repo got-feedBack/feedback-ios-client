@@ -33,6 +33,8 @@ enum WebSocketHandshakeError: Error, LocalizedError {
 // MARK: - Parsed handshake request
 
 struct WebSocketHandshakeRequest: Sendable {
+    /// The request-target from the upgrade request line (e.g. `/ws/highway/foo.sloppak`).
+    let path: String
     let key: String
 }
 
@@ -42,8 +44,9 @@ struct WebSocketHandshakeRequest: Sendable {
 /// that ProxySession has already started and whose raw HTTP request bytes ProxySession
 /// has already consumed from the NWConnection receive buffer.
 ///
-/// Phase 3, Tasks 1–2 only. On success, the connection is left open and idle;
-/// Phase 3 Task 3 will attach the upstream `URLSessionWebSocketTask`.
+/// On success, leaves the connection open and returns the parsed handshake
+/// request (including the path) so `ProxySession` can attach the upstream
+/// `URLSessionWebSocketTask` via `WebSocketProxyHandler`.
 struct WebSocketHandshakeHandler {
 
     // MARK: - Upgrade detection
@@ -78,18 +81,23 @@ struct WebSocketHandshakeHandler {
     ///   - connection: An `NWConnection` already started by `ProxySession`.
     ///   - rawRequest: Full HTTP request bytes already read by `ProxySession` for routing.
     ///
-    /// On success, sends `HTTP/1.1 101 Switching Protocols` and returns with the
-    /// connection still open — Task 3 will wire the upstream `URLSessionWebSocketTask`.
-    /// On any validation failure, writes a 400 response and cancels the connection.
-    func handle(_ connection: NWConnection, rawRequest: Data) async {
+    /// On success, sends `HTTP/1.1 101 Switching Protocols` and returns the parsed
+    /// handshake request (including the path) so the caller can wire the upstream
+    /// `URLSessionWebSocketTask`.
+    ///
+    /// On any validation failure, writes a 400 response, cancels the connection,
+    /// and returns `nil`.
+    func handle(_ connection: NWConnection, rawRequest: Data) async -> WebSocketHandshakeRequest? {
         do {
             let request = try Self.parseHandshakeRequest(rawRequest)
             let acceptKey = Self.computeAcceptKey(for: request.key)
             try await sendHandshakeResponse(acceptKey: acceptKey, to: connection)
+            return request
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
             await writeErrorResponse(status: 400, message: message, to: connection)
             connection.cancel()
+            return nil
         }
     }
 
@@ -124,6 +132,7 @@ struct WebSocketHandshakeHandler {
         guard method.uppercased() == "GET" else {
             throw WebSocketHandshakeError.invalidMethod(method)
         }
+        let path = parts.count >= 2 ? String(parts[1]) : "/"
 
         // Collect headers with lowercased names for case-insensitive lookup.
         var headers: [String: String] = [:]
@@ -155,7 +164,7 @@ struct WebSocketHandshakeHandler {
             throw WebSocketHandshakeError.unsupportedVersion(headers["sec-websocket-version"])
         }
 
-        return WebSocketHandshakeRequest(key: key)
+        return WebSocketHandshakeRequest(path: path, key: key)
     }
 
     // MARK: - Accept key computation
