@@ -71,14 +71,36 @@ struct HTTPProxyHandler {
 
         do {
             let rawRequest = try await readRawRequest(from: connection)
-            let parsed = try HTTPProxyHandler.parseRequest(from: rawRequest)
-            let urlRequest = try buildURLRequest(from: parsed)
-            try await relayResponse(for: urlRequest, to: connection, urlSession: urlSession)
+            try await processRequest(rawRequest, on: connection, urlSession: urlSession)
         } catch let error as HTTPProxyHandlerError {
             await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription ?? "\(error)")
         } catch {
             await writeErrorResponse(to: connection, status: 502, message: error.localizedDescription)
         }
+    }
+
+    /// Handle one HTTP request/response cycle on a connection already started by
+    /// the caller, with the raw request bytes already read for routing.
+    ///
+    /// Called from `ProxySession` after it reads the request to detect
+    /// `Upgrade: websocket` before routing. The connection must already be started;
+    /// this method does not call `connection.start()`. Always cancels `connection`
+    /// on return, matching `handle(_:urlSession:)`'s per-connection lifecycle.
+    func handle(_ connection: NWConnection, rawRequest: Data, urlSession: URLSession = .shared) async {
+        defer { connection.cancel() }
+        do {
+            try await processRequest(rawRequest, on: connection, urlSession: urlSession)
+        } catch let error as HTTPProxyHandlerError {
+            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription ?? "\(error)")
+        } catch {
+            await writeErrorResponse(to: connection, status: 502, message: error.localizedDescription)
+        }
+    }
+
+    private func processRequest(_ rawRequest: Data, on connection: NWConnection, urlSession: URLSession) async throws {
+        let parsed = try HTTPProxyHandler.parseRequest(from: rawRequest)
+        let urlRequest = try buildURLRequest(from: parsed)
+        try await relayResponse(for: urlRequest, to: connection, urlSession: urlSession)
     }
 }
 

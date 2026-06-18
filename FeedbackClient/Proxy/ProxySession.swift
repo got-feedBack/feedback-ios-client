@@ -4,8 +4,9 @@
 import Foundation
 import Network
 
-/// Owns one `LocalHTTPSServer` and dispatches each accepted connection to an
-/// `HTTPProxyHandler`, handling connections concurrently.
+/// Owns one `LocalHTTPSServer` and dispatches each accepted connection to either
+/// `WebSocketHandshakeHandler` (when `Upgrade: websocket` is present) or
+/// `HTTPProxyHandler` (all other requests), handling connections concurrently.
 ///
 /// ## Type rationale
 /// `actor` is the right primitive here for two reasons. First, reference semantics
@@ -37,6 +38,14 @@ actor ProxySession {
 
     /// Start the local HTTPS server and dispatch accepted connections to the proxy handler.
     ///
+    /// For each accepted connection, reads the full HTTP request to detect
+    /// `Upgrade: websocket` before routing:
+    /// - WebSocket upgrade requests → `WebSocketHandshakeHandler.handle(_:rawRequest:)`
+    /// - All other requests → `HTTPProxyHandler.handle(_:rawRequest:urlSession:)`
+    ///
+    /// Both handlers receive the already-started connection and the already-read raw
+    /// request bytes, so neither needs to start the connection or read from it again.
+    ///
     /// Blocks until `stop()` finishes the connection stream (or the enclosing `Task` is
     /// cancelled), then cancels any in-flight per-connection tasks and returns. Designed
     /// for SwiftUI's `.task` modifier:
@@ -46,11 +55,6 @@ actor ProxySession {
     /// ```
     ///
     /// with `stop()` called from `.onDisappear`.
-    ///
-    /// Phase 3 note: the `for await` dispatch loop is the natural extension point for
-    /// WebSocket routing — inspect the `Upgrade: websocket` header here and dispatch to
-    /// `WebSocketProxyHandler` (not yet implemented) before falling through to HTTP.
-    /// No restructuring of `ProxySession` is needed when that handler is added.
     ///
     /// - Throws: `IdentityProvisionerError` or `LocalHTTPSServerError` from the
     ///   underlying `LocalHTTPSServer.start()`.
@@ -64,6 +68,7 @@ actor ProxySession {
         // the addTask closure captures only Sendable values (Swift 6 region isolation).
         let handler = self.handler
         let session = self.urlSession
+        let wsHandler = WebSocketHandshakeHandler()
 
         // Each connection gets its own child task so a slow or long-lived request does
         // not block the next connection from being accepted and dispatched.
@@ -73,7 +78,19 @@ actor ProxySession {
         await withTaskGroup(of: Void.self) { group in
             for await connection in stream {
                 group.addTask {
-                    await handler.handle(connection, urlSession: session)
+                    // Start the connection and read the full raw request before routing.
+                    // Both downstream handlers expect an already-started connection with
+                    // rawRequest already consumed from the NWConnection receive buffer.
+                    connection.start(queue: .global(qos: .userInitiated))
+                    guard let rawRequest = try? await readHTTPRequestForRouting(from: connection) else {
+                        connection.cancel()
+                        return
+                    }
+                    if WebSocketHandshakeHandler.isWebSocketUpgrade(rawRequest) {
+                        await wsHandler.handle(connection, rawRequest: rawRequest)
+                    } else {
+                        await handler.handle(connection, rawRequest: rawRequest, urlSession: session)
+                    }
                 }
             }
             group.cancelAll()
@@ -91,4 +108,75 @@ actor ProxySession {
         await server?.stop()
         server = nil
     }
+}
+
+// MARK: - Routing helpers
+
+/// Read a complete HTTP/1.1 request (headers + body) from `connection` for routing.
+///
+/// Mirrors `HTTPProxyHandler.readRawRequest(from:)`. Called by `ProxySession.start()`'s
+/// dispatch loop before routing to either handler. Intentionally not shared with
+/// `HTTPProxyHandler` — see PLAN.md Phase 3 "Parser-sharing decision" for the rationale.
+///
+/// Returns the full raw request bytes (header block + \r\n\r\n + body), or throws on
+/// malformed input or connection error.
+private func readHTTPRequestForRouting(from connection: NWConnection) async throws -> Data {
+    var buffer = Data()
+    let headerTerminator = Data("\r\n\r\n".utf8)
+
+    while buffer.range(of: headerTerminator) == nil {
+        let chunk = try await receiveRoutingChunk(from: connection)
+        if chunk.isEmpty { break }
+        buffer.append(chunk)
+        if buffer.count > 1_048_576 {
+            throw ProxyRoutingError.requestTooLarge
+        }
+    }
+
+    guard let terminatorRange = buffer.range(of: headerTerminator) else {
+        throw ProxyRoutingError.malformedRequest
+    }
+
+    let headerBlock = buffer[..<terminatorRange.lowerBound]
+    let bodyStart = buffer[terminatorRange.upperBound...]
+
+    // Parse Content-Length so we read the full body before routing.
+    let headerString = String(data: headerBlock, encoding: .utf8) ?? ""
+    let contentLength: Int = headerString
+        .components(separatedBy: "\r\n")
+        .dropFirst()
+        .compactMap { line -> Int? in
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "content-length" else { return nil }
+            return Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+        }
+        .first ?? 0
+
+    var body = Data(bodyStart)
+    while body.count < contentLength {
+        let chunk = try await receiveRoutingChunk(from: connection)
+        if chunk.isEmpty { break }
+        body.append(chunk)
+    }
+
+    var full = Data(headerBlock)
+    full.append(headerTerminator)
+    full.append(body)
+    return full
+}
+
+private func receiveRoutingChunk(from connection: NWConnection) async throws -> Data {
+    try await withCheckedThrowingContinuation { continuation in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+            if let error { continuation.resume(throwing: error) }
+            else if let data, !data.isEmpty { continuation.resume(returning: data) }
+            else { continuation.resume(returning: Data()) }
+        }
+    }
+}
+
+private enum ProxyRoutingError: Error {
+    case requestTooLarge
+    case malformedRequest
 }
