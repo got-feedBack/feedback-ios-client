@@ -47,6 +47,14 @@ struct ConnectingView: View {
     /// restart, implementing the "Try Again" reconnect flow without view dismissal.
     @State private var reconnectID = 0
 
+    /// True while `startSession()`'s proxy is running (between `ps.start()` entry and
+    /// return). Used by the foreground-return handler to decide whether to reconnect.
+    @State private var sessionIsRunning = false
+
+    /// Set to true when the app enters the background; guards the foreground handler
+    /// against firing on the initial `.active` state when the view first appears.
+    @State private var wasBackgrounded = false
+
     @Environment(\.dismiss) private var dismiss
 
     // MARK: - Body
@@ -114,6 +122,25 @@ struct ConnectingView: View {
             Task { await ps?.stop() }
             midiBridge?.stop()
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.didEnterBackgroundNotification
+        )) { _ in
+            wasBackgrounded = true
+            midiBridge?.suspend()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.didBecomeActiveNotification
+        )) { _ in
+            // Guard against the initial `.active` state when the view first appears;
+            // only act on a genuine background → foreground transition.
+            guard wasBackgrounded else { return }
+            wasBackgrounded = false
+            midiBridge?.resume()
+            // If the proxy session exited while the app was backgrounded, restart it.
+            if !sessionIsRunning {
+                reconnectID += 1
+            }
+        }
     }
 
     // MARK: - Computed helpers
@@ -143,6 +170,7 @@ struct ConnectingView: View {
         uiDelegate = nil
         navDelegate = nil
         midiBridge = nil
+        sessionIsRunning = false
         state = .connecting
 
         oldBridge?.stop()
@@ -189,6 +217,8 @@ struct ConnectingView: View {
         // SAFETY: compile-time string constant — always a valid URL.
         wv.load(URLRequest(url: URL(string: "https://localhost:8443")!))
 
+        sessionIsRunning = true
+        defer { sessionIsRunning = false }
         do {
             // Blocks until stop() is called from onDisappear, the enclosing Task is
             // cancelled (reconnectID changed), or the listener errors.

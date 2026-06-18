@@ -49,6 +49,23 @@ actor MIDIBridge {
         bleDevices.removeAll()
     }
 
+    /// Stops BLE scanning. Call when the app enters the background so the system
+    /// does not penalise the app for scanning while suspended.
+    func suspendBLEScan() {
+        centralManager?.stopScan()
+    }
+
+    /// Resumes BLE scanning after the app returns to the foreground.
+    /// If CoreBluetooth is not yet powered on, `centralManagerDidUpdateState` in
+    /// `BLEDelegate` will call `bleManagerReady()` once power is restored.
+    func resumeBLEScan() {
+        guard let cm = centralManager, cm.state == .poweredOn else { return }
+        cm.scanForPeripherals(
+            withServices: [CBUUID(string: "03B80E5A-EDE8-4B33-A751-6CE34EC4C700")],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+    }
+
     // MARK: CoreMIDI
 
     private func startCoreMIDI() throws {

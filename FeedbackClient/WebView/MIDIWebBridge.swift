@@ -34,6 +34,16 @@ final class MIDIWebBridge: NSObject {
         Task { await midiActor.stop() }
     }
 
+    /// Stops BLE scanning. Call when the app enters the background.
+    func suspend() {
+        Task { await midiActor.suspendBLEScan() }
+    }
+
+    /// Resumes BLE scanning. Call when the app returns to the foreground.
+    func resume() {
+        Task { await midiActor.resumeBLEScan() }
+    }
+
     // MARK: WKScriptMessageHandler (called by WeakMessageHandler trampoline)
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
