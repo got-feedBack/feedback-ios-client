@@ -11,7 +11,31 @@ import WebKit
 func makeFeedbackWebViewConfiguration(midiBridge: MIDIWebBridge? = nil) -> WKWebViewConfiguration {
     let config = WKWebViewConfiguration()
     installMIDIShim(into: config, midiBridge: midiBridge)
+    installNoZoomScript(into: config)
     return config
+}
+
+@MainActor
+private func installNoZoomScript(into config: WKWebViewConfiguration) {
+    // Prevents double-tap and pinch zoom on the WKWebView. Modifies (or creates)
+    // the page's viewport meta tag to add user-scalable=no. Runs before any page
+    // JS so the constraint is in place before feedBack's own scripts execute.
+    let source = """
+    (function() {
+        var m = document.querySelector('meta[name=viewport]');
+        if (m) {
+            if (!/user-scalable/.test(m.content)) m.content += ', user-scalable=no';
+            else m.content = m.content.replace(/user-scalable=[^,]+/, 'user-scalable=no');
+        } else {
+            var n = document.createElement('meta');
+            n.name = 'viewport';
+            n.content = 'width=device-width, initial-scale=1.0, user-scalable=no';
+            document.head.appendChild(n);
+        }
+    })();
+    """
+    let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    config.userContentController.addUserScript(script)
 }
 
 @MainActor
