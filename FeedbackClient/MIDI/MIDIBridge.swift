@@ -350,7 +350,12 @@ func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
         guard runningStatus != 0 else { break } // malformed: data byte before any status
 
         let dataCount = midiDataByteCount(for: runningStatus)
-        guard dataCount > 0 else { continue } // SysEx or unhandled — skip and continue
+        guard dataCount > 0 else {
+            // SysEx/System Common body bytes (< 0x80) must be consumed one at a time;
+            // without this, the running-status path loops forever on those bytes.
+            if b & 0x80 == 0 { i = data.index(after: i) }
+            continue
+        }
 
         guard data.distance(from: i, to: data.endIndex) >= dataCount else { break }
 

@@ -97,6 +97,25 @@ final class MIDIBridgeTests: XCTestCase {
         XCTAssertEqual(messages[1], [0x90, 62, 64])
     }
 
+    func testParse_midiClockInterleaved_doesNotDropSubsequentNotes() {
+        // [Header][Ts1][NoteOn][60][64][Ts2][0xF8][Ts3][NoteOn][62][64]
+        // Pins the break→continue fix: NoteOn(62,64) must not be silently dropped.
+        let packet = Data([0x80, 0x80, 0x90, 60, 64, 0x81, 0xF8, 0x82, 0x90, 62, 64])
+        let messages = parseBLEMIDIPacket(packet)
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages[0], [0x90, 60, 64])
+        XCTAssertEqual(messages[1], [0x90, 62, 64])
+    }
+
+    func testParse_sysExInPacket_skippedAndParsingContinues() {
+        // [Header][Ts][0xF0][0x41][0x10][0xF7][Ts][NoteOn][62][64]
+        // Pins the SysEx body-byte advance: parser must not loop forever on 0x41/0x10.
+        let packet = Data([0x80, 0x81, 0xF0, 0x41, 0x10, 0xF7, 0x82, 0x90, 62, 64])
+        let messages = parseBLEMIDIPacket(packet)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertEqual(messages[0], [0x90, 62, 64])
+    }
+
     // MARK: - parseBLEMIDIPacket: filtered messages
 
     func testParse_activeSensing_filtered() {
