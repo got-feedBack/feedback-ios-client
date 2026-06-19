@@ -47,6 +47,8 @@ actor MIDIBridge {
         if inputPort != 0 { MIDIPortDispose(inputPort); inputPort = 0 }
         if midiClient != 0 { MIDIClientDispose(midiClient); midiClient = 0 }
         centralManager?.stopScan()
+        centralManager = nil  // break the BLEDelegate ↔ MIDIBridge retain cycle
+        bleDelegate = nil     // releasing BLEDelegate stops all CB callbacks
         midiDevices.removeAll()
         bleDevices.removeAll()
     }
@@ -107,6 +109,10 @@ actor MIDIBridge {
                 var packetPtr = (UnsafeMutableRawPointer(mutating: eventList) + packetFieldOffset)
                     .assumingMemoryBound(to: MIDIEventPacket.self)
                 for i in 0 ..< numPackets {
+                    guard packetPtr.pointee.wordCount > 0 else {
+                        if i < numPackets - 1 { packetPtr = MIDIEventPacketNext(packetPtr) }
+                        continue
+                    }
                     let word   = packetPtr.pointee.words.0
                     let status = UInt8((word >> 16) & 0xFF)
                     let d1     = UInt8((word >>  8) & 0xFF)
@@ -331,8 +337,7 @@ func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
 
         let b = data[i]
 
-        // Real-time bytes (0xF8–0xFF) are single-byte messages that must not alter
-        // running status (MIDI 1.0 §2.3). Handle before the status-update path.
+        // Real-time bytes (0xF8–0xFF): single-byte, must not alter running status (MIDI 1.0 §2.3).
         if b >= 0xF8 {
             i = data.index(after: i)
             // Skip Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
@@ -340,23 +345,26 @@ func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
             continue
         }
 
-        if b & 0x80 != 0 {
-            // Non-real-time status byte — update running status.
-            runningStatus = b
+        // System Common (0xF0–0xF7) cancels channel-voice running status (MIDI 1.0 §5.0).
+        if b >= 0xF0 {
+            runningStatus = 0
             i = data.index(after: i)
-        }
-        // b & 0x80 == 0: running-status data byte; use runningStatus as-is.
-
-        guard runningStatus != 0 else { break } // malformed: data byte before any status
-
-        let dataCount = midiDataByteCount(for: runningStatus)
-        guard dataCount > 0 else {
-            // SysEx/System Common body bytes (< 0x80) must be consumed one at a time;
-            // without this, the running-status path loops forever on those bytes.
-            if b & 0x80 == 0 { i = data.index(after: i) }
             continue
         }
 
+        if b & 0x80 != 0 {
+            // Channel-voice status byte — update running status.
+            runningStatus = b
+            i = data.index(after: i)
+        }
+        // b & 0x80 == 0: data byte; use runningStatus as-is.
+
+        // No established status: advance past this byte to avoid looping.
+        // Also consumes SysEx/System Common body bytes when runningStatus was cleared above.
+        guard runningStatus != 0 else { i = data.index(after: i); continue }
+
+        // runningStatus is always a channel-voice byte (0x80–0xEF) here; dataCount is 1 or 2.
+        let dataCount = midiDataByteCount(for: runningStatus)
         guard data.distance(from: i, to: data.endIndex) >= dataCount else { break }
 
         var msg: [UInt8] = [runningStatus]
