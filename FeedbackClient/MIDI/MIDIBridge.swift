@@ -313,23 +313,7 @@ private final class BLEDelegate: NSObject,
 
 // MARK: - BLE MIDI packet parser
 
-/// Parse MIDI messages from a BLE MIDI packet.
-///
-/// BLE MIDI packet format (Apple "MIDI over Bluetooth Low Energy" spec, §3.2):
-///   - Byte 0: Header byte — always `0x80 | timestamp_high`.
-///   - Each MIDI event starts with an optional TimestampLow byte
-///     (`0x80–0xBF`, i.e. bit 7 set and bit 6 clear), followed by either:
-///       • A MIDI status byte (`0x80–0xFF`) and its data bytes, or
-///       • MIDI data bytes for running status (omitting the repeated status byte).
-///   - MIDI data bytes are always `0x00–0x7F` (bit 7 = 0).
-///
-/// At each event boundary the parser consumes one leading byte in the range
-/// `0x80–0xBF` as a timestamp. Because MIDI data bytes cannot have bit 7 set,
-/// there is no ambiguity between a timestamp byte and a running-status data byte
-/// at that position. After consuming the optional timestamp, the next byte with
-/// bit 7 set is the new MIDI status; without bit 7 it is running-status data.
-///
-/// Exposed as `internal` for unit testing. The actor calls it via `bleReceivedData`.
+// BLE MIDI packet parser (Apple BLE MIDI spec §3.2). Internal for @testable unit tests.
 func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
     guard data.count >= 2 else { return [] }
 
@@ -338,29 +322,35 @@ func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
     var runningStatus: UInt8 = 0
 
     while i < data.endIndex {
-        // At an event boundary: consume an optional TimestampLow byte (0x80–0xBF).
-        // TimestampLow: bit 7 = 1, bit 6 = 0. MIDI data bytes always have bit 7 = 0,
-        // so a byte in 0x80–0xBF here can only be a timestamp or a new status byte.
-        // The spec places the timestamp first, so consume it greedily.
+        // Consume optional TimestampLow (0x80–0xBF: bit 7 set, bit 6 clear).
         let b0 = data[i]
         if b0 & 0xC0 == 0x80 {
-            // Timestamp byte — advance past it.
             i = data.index(after: i)
             guard i < data.endIndex else { break }
         }
 
         let b = data[i]
+
+        // Real-time bytes (0xF8–0xFF) are single-byte messages that must not alter
+        // running status (MIDI 1.0 §2.3). Handle before the status-update path.
+        if b >= 0xF8 {
+            i = data.index(after: i)
+            // Skip Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
+            if b != 0xF8 && b != 0xFE { messages.append([b]) }
+            continue
+        }
+
         if b & 0x80 != 0 {
-            // New MIDI status byte.
+            // Non-real-time status byte — update running status.
             runningStatus = b
             i = data.index(after: i)
         }
-        // If b & 0x80 == 0 this is a running-status data byte; use runningStatus as-is.
+        // b & 0x80 == 0: running-status data byte; use runningStatus as-is.
 
-        guard runningStatus != 0 else { break }
+        guard runningStatus != 0 else { break } // malformed: data byte before any status
 
         let dataCount = midiDataByteCount(for: runningStatus)
-        guard dataCount > 0 else { break } // SysEx / unhandled — stop parsing
+        guard dataCount > 0 else { continue } // SysEx or unhandled — skip and continue
 
         guard data.distance(from: i, to: data.endIndex) >= dataCount else { break }
 
@@ -369,21 +359,12 @@ func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
             msg.append(data[i])
             i = data.index(after: i)
         }
-        // Filter Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
-        let s = msg[0]
-        guard s != 0xFE, s != 0xF8 else { continue }
         messages.append(msg)
     }
     return messages
 }
 
-/// Returns the number of data bytes that follow the given MIDI status byte.
-///
-/// Covers the message types feedBack's plugins consume (Note On/Off, Sustain CC,
-/// Pitch Bend, Program Change, Channel Pressure, Polyphonic Aftertouch).
-/// Returns 0 for System Exclusive and unhandled system messages.
-///
-/// Exposed as `internal` so `parseBLEMIDIPacket` unit tests can verify individual cases.
+// Data byte count for a MIDI status byte; 0 for SysEx/real-time. Internal for @testable tests.
 func midiDataByteCount(for status: UInt8) -> Int {
     switch status & 0xF0 {
     case 0x80, 0x90, 0xA0, 0xB0, 0xE0: return 2 // Note Off/On, Poly AT, CC, Pitch Bend

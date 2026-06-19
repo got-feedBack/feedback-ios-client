@@ -365,6 +365,7 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         case nil:
             return "Cannot reach feedBack at \(host):\(port). Check the server address and tap Try Again."
         default:
+            // SAFETY: `case nil:` above exhausts the nil case; `code` is non-nil here.
             return "Cannot reach feedBack at \(host):\(port) (error \(code!.rawValue)). Check the server address and tap Try Again."
         }
     }
