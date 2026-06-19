@@ -37,8 +37,10 @@ actor MIDIBridge {
 
     func start(delegate: any MIDIBridgeDelegate) throws {
         self.delegate = delegate
-        try startCoreMIDI()
+        // Start BLE unconditionally — it is independent of CoreMIDI. A CoreMIDI
+        // failure (rare on device) must not silently disable BLE MIDI as well.
         startBLE()
+        try startCoreMIDI()
     }
 
     func stop() {
@@ -82,19 +84,42 @@ actor MIDIBridge {
             "FeedbackClientIn" as CFString,
             MIDIProtocolID._1_0,
             &inputPort
-        ) { [weak self] eventList, _ in
+        ) { [weak self] eventList, srcConnRefCon in
             guard let self else { return }
-            // Parse while the pointer is valid (cannot store the pointer across Task boundary).
-            // For MIDI 1.0 protocol each UMP word layout: [type|group][status][d1][d2].
-            // TODO(phase-4): iterate all numPackets for sources that batch multiple packets.
-            guard eventList.pointee.numPackets >= 1 else { return }
-            let word = eventList.pointee.packet.words.0
-            let status = UInt8((word >> 16) & 0xFF)
-            let d1     = UInt8((word >>  8) & 0xFF)
-            let d2     = UInt8( word        & 0xFF)
-            guard status != 0, status != 0xFE, status != 0xF8 else { return }
-            let bytes = [status, d1, d2]
-            Task { await self.receivedMIDIBytes(bytes) }
+            // Recover the originating endpoint's uniqueID from the refcon bit pattern set
+            // at MIDIPortConnectSource time. Used to attribute each message to its source
+            // device when multiple MIDI sources are connected simultaneously.
+            let uidInt32 = Int32(truncatingIfNeeded: Int(bitPattern: srcConnRefCon))
+
+            // Parse ALL packets in the event list before crossing the Task boundary —
+            // the eventList pointer is only valid for the duration of this callback.
+            // For MIDI 1.0 protocol each UMP packet encodes one message as:
+            //   words.0 = [type|group (8 bits)][status (8 bits)][d1 (8 bits)][d2 (8 bits)]
+            //
+            // MIDIEventList.unsafeSequence() is not exposed in this SDK; iterate manually.
+            // C layout: { MIDIProtocolID (4 B), numPackets (4 B), MIDIEventPacket packet[1] }
+            // MIDIEventPacket has 8-byte alignment; offset 8 is correctly aligned.
+            var parsedMessages: [[UInt8]] = []
+            let numPackets = Int(eventList.pointee.numPackets)
+            if numPackets > 0 {
+                let packetFieldOffset = MemoryLayout<MIDIProtocolID>.size
+                                      + MemoryLayout<UInt32>.size
+                var packetPtr = (UnsafeMutableRawPointer(mutating: eventList) + packetFieldOffset)
+                    .assumingMemoryBound(to: MIDIEventPacket.self)
+                for i in 0 ..< numPackets {
+                    let word   = packetPtr.pointee.words.0
+                    let status = UInt8((word >> 16) & 0xFF)
+                    let d1     = UInt8((word >>  8) & 0xFF)
+                    let d2     = UInt8( word        & 0xFF)
+                    // Filter Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
+                    if status != 0 && status != 0xFE && status != 0xF8 {
+                        parsedMessages.append([status, d1, d2])
+                    }
+                    if i < numPackets - 1 { packetPtr = MIDIEventPacketNext(packetPtr) }
+                }
+            }
+            guard !parsedMessages.isEmpty else { return }
+            Task { await self.receivedMIDIMessages(parsedMessages, fromUID: uidInt32) }
         }
         guard status == noErr else { throw MIDIError(status: status, context: "MIDIInputPortCreate") }
 
@@ -114,17 +139,34 @@ actor MIDIBridge {
                 manufacturer: endpointString(endpoint, kMIDIPropertyManufacturer) ?? ""
             )
             updated[uid] = info
-            MIDIPortConnectSource(inputPort, endpoint, nil)
+            // Pass the endpoint's uniqueID as the refcon bit pattern so the input
+            // callback can identify the originating source per MIDIPortConnectSource call.
+            // Zero uniqueID maps to nil (UnsafeMutableRawPointer(bitPattern: 0) == nil),
+            // which the callback treats as "source unknown" and falls back to first device.
+            let rawUID = endpointInt32UID(endpoint)
+            let refcon = UnsafeMutableRawPointer(bitPattern: Int(rawUID))
+            MIDIPortConnectSource(inputPort, endpoint, refcon)
         }
         midiDevices = updated
         notifyDeviceListChanged()
     }
 
-    private func receivedMIDIBytes(_ bytes: [UInt8]) {
-        // Use the first connected CoreMIDI device as the source ID.
-        // TODO(phase-4): track per-endpoint source when multiple devices are present.
-        guard let id = midiDevices.values.first?.id else { return }
-        delegate?.midiMessage(fromDevice: id, bytes: bytes)
+    private func receivedMIDIMessages(_ messages: [[UInt8]], fromUID uidInt32: Int32) {
+        // Resolve the source device ID from the recovered uniqueID. If the ID is not in
+        // the current device table (e.g. the device was removed between callback and Task
+        // dispatch, or UID was 0/unset), fall back to the first known device.
+        let deviceID: String
+        let candidateID = "midi-\(uidInt32)"
+        if midiDevices[candidateID] != nil {
+            deviceID = candidateID
+        } else if let first = midiDevices.values.first?.id {
+            deviceID = first
+        } else {
+            return
+        }
+        for bytes in messages {
+            delegate?.midiMessage(fromDevice: deviceID, bytes: bytes)
+        }
     }
 
     // MARK: CoreBluetooth
@@ -161,11 +203,9 @@ actor MIDIBridge {
     }
 
     func bleReceivedData(_ data: Data, deviceID: String) {
-        // BLE MIDI packet: [header byte][timestamp byte][status][d1][d2…]
-        guard data.count >= 3 else { return }
-        let bytes = Array(data.dropFirst(2))
-        guard bytes[0] != 0xFE, bytes[0] != 0xF8 else { return }
-        delegate?.midiMessage(fromDevice: deviceID, bytes: bytes)
+        for bytes in parseBLEMIDIPacket(data) {
+            delegate?.midiMessage(fromDevice: deviceID, bytes: bytes)
+        }
     }
 
     // MARK: Helpers
@@ -176,9 +216,13 @@ actor MIDIBridge {
     }
 
     private func endpointUID(_ endpoint: MIDIEndpointRef) -> String {
+        "midi-\(endpointInt32UID(endpoint))"
+    }
+
+    private func endpointInt32UID(_ endpoint: MIDIEndpointRef) -> Int32 {
         var uid: Int32 = 0
         MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, &uid)
-        return "midi-\(uid)"
+        return uid
     }
 
     private func endpointString(_ endpoint: MIDIEndpointRef, _ prop: CFString) -> String? {
@@ -264,6 +308,87 @@ private final class BLEDelegate: NSObject,
         guard error == nil, let data = characteristic.value else { return }
         let idString = peripheral.identifier.uuidString
         Task { await bridge.bleReceivedData(data, deviceID: idString) }
+    }
+}
+
+// MARK: - BLE MIDI packet parser
+
+/// Parse MIDI messages from a BLE MIDI packet.
+///
+/// BLE MIDI packet format (Apple "MIDI over Bluetooth Low Energy" spec, §3.2):
+///   - Byte 0: Header byte — always `0x80 | timestamp_high`.
+///   - Each MIDI event starts with an optional TimestampLow byte
+///     (`0x80–0xBF`, i.e. bit 7 set and bit 6 clear), followed by either:
+///       • A MIDI status byte (`0x80–0xFF`) and its data bytes, or
+///       • MIDI data bytes for running status (omitting the repeated status byte).
+///   - MIDI data bytes are always `0x00–0x7F` (bit 7 = 0).
+///
+/// At each event boundary the parser consumes one leading byte in the range
+/// `0x80–0xBF` as a timestamp. Because MIDI data bytes cannot have bit 7 set,
+/// there is no ambiguity between a timestamp byte and a running-status data byte
+/// at that position. After consuming the optional timestamp, the next byte with
+/// bit 7 set is the new MIDI status; without bit 7 it is running-status data.
+///
+/// Exposed as `internal` for unit testing. The actor calls it via `bleReceivedData`.
+func parseBLEMIDIPacket(_ data: Data) -> [[UInt8]] {
+    guard data.count >= 2 else { return [] }
+
+    var messages: [[UInt8]] = []
+    var i = data.index(after: data.startIndex) // skip header byte
+    var runningStatus: UInt8 = 0
+
+    while i < data.endIndex {
+        // At an event boundary: consume an optional TimestampLow byte (0x80–0xBF).
+        // TimestampLow: bit 7 = 1, bit 6 = 0. MIDI data bytes always have bit 7 = 0,
+        // so a byte in 0x80–0xBF here can only be a timestamp or a new status byte.
+        // The spec places the timestamp first, so consume it greedily.
+        let b0 = data[i]
+        if b0 & 0xC0 == 0x80 {
+            // Timestamp byte — advance past it.
+            i = data.index(after: i)
+            guard i < data.endIndex else { break }
+        }
+
+        let b = data[i]
+        if b & 0x80 != 0 {
+            // New MIDI status byte.
+            runningStatus = b
+            i = data.index(after: i)
+        }
+        // If b & 0x80 == 0 this is a running-status data byte; use runningStatus as-is.
+
+        guard runningStatus != 0 else { break }
+
+        let dataCount = midiDataByteCount(for: runningStatus)
+        guard dataCount > 0 else { break } // SysEx / unhandled — stop parsing
+
+        guard data.distance(from: i, to: data.endIndex) >= dataCount else { break }
+
+        var msg: [UInt8] = [runningStatus]
+        for _ in 0 ..< dataCount {
+            msg.append(data[i])
+            i = data.index(after: i)
+        }
+        // Filter Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
+        let s = msg[0]
+        guard s != 0xFE, s != 0xF8 else { continue }
+        messages.append(msg)
+    }
+    return messages
+}
+
+/// Returns the number of data bytes that follow the given MIDI status byte.
+///
+/// Covers the message types feedBack's plugins consume (Note On/Off, Sustain CC,
+/// Pitch Bend, Program Change, Channel Pressure, Polyphonic Aftertouch).
+/// Returns 0 for System Exclusive and unhandled system messages.
+///
+/// Exposed as `internal` so `parseBLEMIDIPacket` unit tests can verify individual cases.
+func midiDataByteCount(for status: UInt8) -> Int {
+    switch status & 0xF0 {
+    case 0x80, 0x90, 0xA0, 0xB0, 0xE0: return 2 // Note Off/On, Poly AT, CC, Pitch Bend
+    case 0xC0, 0xD0:                    return 1 // Program Change, Channel Pressure
+    default:                            return 0 // SysEx, real-time — not handled
     }
 }
 
