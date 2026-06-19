@@ -364,9 +364,8 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
             return "No network connection. Connect to Wi-Fi and tap Try Again."
         case nil:
             return "Cannot reach feedBack at \(host):\(port). Check the server address and tap Try Again."
-        default:
-            // SAFETY: `case nil:` above exhausts the nil case; `code` is non-nil here.
-            return "Cannot reach feedBack at \(host):\(port) (error \(code!.rawValue)). Check the server address and tap Try Again."
+        case .some(let c):
+            return "Cannot reach feedBack at \(host):\(port) (error \(c.rawValue)). Check the server address and tap Try Again."
         }
     }
 }
