@@ -6,11 +6,13 @@ import Security
 import X509
 import SwiftASN1
 
-// NOTE(phase-2): Secure Enclave keys are technically compatible with swift-certificates'
-// Certificate.PrivateKey(secKey:) path (signing via SecKeyCreateSignature works in-enclave,
-// public key export works). SE is not used here because SecKeyCreateRandomKey with
-// kSecAttrTokenIDSecureEnclave fails on the iOS Simulator, which is the required test target
-// through Phase 4. Evaluate SE hardening in Phase 5 when physical-device testing begins.
+// NOTE: Secure Enclave (SE) keys are technically compatible with swift-certificates'
+// Certificate.PrivateKey(secKey:) path. SE is not used here for two reasons:
+// (1) SecKeyCreateRandomKey with kSecAttrTokenIDSecureEnclave fails on the iOS Simulator,
+// which remains the required target for xcodebuild unit tests; (2) the key protects only
+// a device-local TLS credential with no user data at stake — the security benefit of SE
+// does not justify the simulator-incompatibility cost for this use case. Revisit if the
+// app is ever distributed with a paid Developer account that enables on-device testing in CI.
 
 /// Errors thrown during TLS identity provisioning.
 enum IdentityProvisionerError: Error, LocalizedError {

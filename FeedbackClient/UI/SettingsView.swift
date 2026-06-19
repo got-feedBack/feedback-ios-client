@@ -38,10 +38,7 @@ struct SettingsView: View {
     /// TextField's `String` binding on commit.
     @State private var portString: String = ""
     
-    /// Whether the user has tapped "Connect".
-    ///
-    /// Phase 1 placeholder — used to trigger navigation to `ConnectingView`.
-    /// Phase 2 will replace this with actual proxy and WKWebView logic.
+    /// Whether the user has tapped "Connect"; drives `navigationDestination`.
     @State private var isConnected: Bool = false
 
     /// Flips to `true` for 1.5 s after a cache clear to show confirmation feedback.

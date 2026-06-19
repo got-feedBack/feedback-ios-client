@@ -41,7 +41,10 @@ private func installNoZoomScript(into config: WKWebViewConfiguration) {
 @MainActor
 private func installMIDIShim(into config: WKWebViewConfiguration, midiBridge: MIDIWebBridge?) {
     guard let url = Bundle.main.url(forResource: "MIDIShim", withExtension: "js"),
-          let source = try? String(contentsOf: url, encoding: .utf8) else { return }
+          let source = try? String(contentsOf: url, encoding: .utf8) else {
+        print("[FeedbackWebView] WARNING: MIDIShim.js not found in bundle — MIDI bridge will be inactive")
+        return
+    }
     let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     config.userContentController.addUserScript(script)
     if let bridge = midiBridge {

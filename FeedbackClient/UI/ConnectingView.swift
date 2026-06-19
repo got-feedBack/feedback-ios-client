@@ -237,10 +237,11 @@ struct ConnectingView: View {
 /// intercepts upstream proxy errors (502/503) to show actionable native UI, and
 /// reports all other navigation failures back to the caller via `onFailure`.
 ///
-/// `limitsNavigationsToAppBoundDomains = true` permits navigations to `localhost`
-/// (listed in `WKAppBoundDomains`), but WebKit still raises a server-trust challenge
-/// for the self-signed TLS certificate — confirmed empirically during Task 7. Without
-/// this delegate the navigation silently fails and the WKWebView shows a blank page.
+/// `limitsNavigationsToAppBoundDomains` is `false` (to allow CDN plugin traffic such
+/// as alphaTab and Google Fonts loaded by feedBack's plugin system). WebKit still raises
+/// a server-trust challenge for the self-signed TLS certificate even when the host is
+/// `localhost` — confirmed empirically during Phase 2 Task 7. Without this delegate the
+/// navigation silently fails and the WKWebView shows a blank page.
 ///
 /// Trust is granted **only** to the certificate produced by `IdentityProvisioner` — not
 /// a blanket accept-all handler. Any other certificate at localhost:8443 is rejected.
@@ -329,7 +330,7 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         }
         let rawCode = http.value(forHTTPHeaderField: "X-Proxy-Error-Code").flatMap(Int.init)
         let code = rawCode.map { URLError.Code(rawValue: $0) }
-        onFailure(friendlyUpstreamMessage(for: code ?? nil))
+        onFailure(friendlyUpstreamMessage(for: code))
         return .cancel
     }
 
