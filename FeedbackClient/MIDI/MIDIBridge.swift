@@ -95,8 +95,13 @@ actor MIDIBridge {
 
             // Parse ALL packets in the event list before crossing the Task boundary —
             // the eventList pointer is only valid for the duration of this callback.
-            // For MIDI 1.0 protocol each UMP packet encodes one message as:
-            //   words.0 = [type|group (8 bits)][status (8 bits)][d1 (8 bits)][d2 (8 bits)]
+            //
+            // A single MIDIEventPacket can contain multiple packed MIDI 1.0 UMP words
+            // (e.g. the WIDI Uhost packs CC#88 Hi-Res Velocity Prefix + Note On into one
+            // packet with wordCount=2). Iterate every word, not just words.0.
+            //
+            // Each MIDI 1.0 channel voice word (type 0x2):
+            //   [type|group (8 bits)][status (8 bits)][d1 (8 bits)][d2 (8 bits)]
             //
             // MIDIEventList.unsafeSequence() is not exposed in this SDK; iterate manually.
             // C layout: { MIDIProtocolID (4 B), numPackets (4 B), MIDIEventPacket packet[1] }
@@ -109,17 +114,25 @@ actor MIDIBridge {
                 var packetPtr = (UnsafeMutableRawPointer(mutating: eventList) + packetFieldOffset)
                     .assumingMemoryBound(to: MIDIEventPacket.self)
                 for i in 0 ..< numPackets {
-                    guard packetPtr.pointee.wordCount > 0 else {
+                    let wordCount = Int(packetPtr.pointee.wordCount)
+                    guard wordCount > 0 else {
                         if i < numPackets - 1 { packetPtr = MIDIEventPacketNext(packetPtr) }
                         continue
                     }
-                    let word   = packetPtr.pointee.words.0
-                    let status = UInt8((word >> 16) & 0xFF)
-                    let d1     = UInt8((word >>  8) & 0xFF)
-                    let d2     = UInt8( word        & 0xFF)
-                    // Filter Active Sensing (0xFE) and MIDI Clock (0xF8) — not used by feedBack.
-                    if status != 0 && status != 0xFE && status != 0xF8 {
-                        parsedMessages.append([status, d1, d2])
+                    withUnsafeBytes(of: packetPtr.pointee.words) { raw in
+                        let wordBuf = raw.bindMemory(to: UInt32.self)
+                        for j in 0 ..< wordCount {
+                            let word = wordBuf[j]
+                            // Skip non-MIDI-1.0-channel-voice words (type != 0x2).
+                            guard (word >> 28) & 0xF == 0x2 else { continue }
+                            let status = UInt8((word >> 16) & 0xFF)
+                            let d1     = UInt8((word >>  8) & 0xFF)
+                            let d2     = UInt8( word        & 0xFF)
+                            // Filter Active Sensing (0xFE) and MIDI Clock (0xF8).
+                            if status != 0 && status != 0xFE && status != 0xF8 {
+                                parsedMessages.append([status, d1, d2])
+                            }
+                        }
                     }
                     if i < numPackets - 1 { packetPtr = MIDIEventPacketNext(packetPtr) }
                 }
@@ -216,9 +229,12 @@ actor MIDIBridge {
 
     // MARK: Helpers
 
+    var currentDevices: [MIDIDeviceInfo] {
+        Array(midiDevices.values) + Array(bleDevices.values)
+    }
+
     private func notifyDeviceListChanged() {
-        let all = Array(midiDevices.values) + Array(bleDevices.values)
-        delegate?.midiDevicesChanged(all)
+        delegate?.midiDevicesChanged(currentDevices)
     }
 
     private func endpointUID(_ endpoint: MIDIEndpointRef) -> String {

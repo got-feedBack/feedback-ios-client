@@ -44,6 +44,20 @@ final class MIDIWebBridge: NSObject {
         Task { await midiActor.resumeBLEScan() }
     }
 
+    /// Re-pushes the full current device list to the JS shim.
+    ///
+    /// Call this from `WKNavigationDelegate.webView(_:didFinish:)`. The initial
+    /// `midiDevicesChanged` delegate callback fires at CoreMIDI startup, before the
+    /// WKWebView has a live JS context. Resetting `knownIDs` here ensures every device
+    /// is re-advertised to the shim once the page is actually ready to receive it.
+    func pageDidLoad() {
+        knownIDs = []
+        Task {
+            let devices = await midiActor.currentDevices
+            applyDeviceList(devices)
+        }
+    }
+
     // MARK: WKScriptMessageHandler (called by WeakMessageHandler trampoline)
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {

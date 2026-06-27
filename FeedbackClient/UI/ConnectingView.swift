@@ -212,6 +212,7 @@ struct ConnectingView: View {
         midiBridge = bridge
         bridge.attach(to: wv)
         bridge.start()
+        nav.onPageLoad = { Task { @MainActor in bridge.pageDidLoad() } }
         state = .ready
 
         // SAFETY: compile-time string constant — always a valid URL.
@@ -255,6 +256,10 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
     /// needed here, unlike the `NWConnection`/`NWListener` callbacks elsewhere in this
     /// codebase that fire on an internal Network.framework queue (see CLAUDE.md pitfall #3).
     private let onFailure: (String) -> Void
+
+    /// Invoked when a navigation completes successfully. Used to re-push the MIDI device
+    /// list to the JS shim after the page's JS context is live (see MIDIWebBridge.pageDidLoad).
+    var onPageLoad: (() -> Void)?
 
     /// Included in user-facing error messages so the user can identify which host failed.
     private let host: String
@@ -344,6 +349,10 @@ final class FeedbackNavigationDelegate: NSObject, WKNavigationDelegate {
         print("[FeedbackNavigationDelegate] provisional navigation failed: \(error)")
         let code = (error as? URLError).map { $0.code }
         onFailure(friendlyUpstreamMessage(for: code))
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onPageLoad?()
     }
 
     // MARK: - Error message helper
