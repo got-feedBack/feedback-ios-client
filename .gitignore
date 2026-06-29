@@ -28,3 +28,7 @@ xcuserdata/
 *.p12
 *.mobileprovision
 *.xcconfig
+
+# AI session prompt files — never commit
+*-prompt.md
+*-tasks-*.md
