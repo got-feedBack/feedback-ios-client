@@ -25,12 +25,17 @@ RFC 6455 framing is handled by the proxy; frames are relayed without buffering. 
 song highway (`/ws/highway/{filename}`) and pitch-retune (`/ws/retune`) endpoints are
 supported.
 
-**OGG → WAV transcoding**
+**OGG → WAV transcoding (streaming)**
 iOS WebKit has no OGG Vorbis codec. The proxy detects OGG audio responses and decodes
 them to WAV on-device using a vendored copy of `stb_vorbis` (public domain, v1.22) before
 forwarding to the WebView. Range requests are collapsed to a single full fetch so the
-complete file is available for decoding. This approach buffers the full decoded audio in
-memory; see Known issues for the implication for long-form content.
+complete file is available for decoding. Decoding is **incremental**: the proxy reads the
+stream's total length up front, commits an exact `Content-Length` and WAV header, then
+pumps decoded PCM to the connection one block at a time, so the full decoded audio is
+never held in memory. Peak memory is the compressed OGG plus a single block (~tens of KB)
+rather than the entire decoded PCM (~100 MB for a 10-minute stereo stem). Streams whose
+length cannot be read up front fall back to whole-file decode; any decode failure falls
+back to serving the raw OGG.
 
 **CoreMIDI and BLE MIDI bridge**
 USB MIDI devices are enumerated via CoreMIDI. BLE MIDI peripherals are discovered and
@@ -41,15 +46,6 @@ enumeration, hotplug state changes, and Note On / Note Off / sustain CC64 messag
 Safari has no Web MIDI implementation; this bridge has no browser-side workaround.
 
 ### Known issues
-
-- **Long-form OGG stems do not play.** The OGG → WAV transcoding path uses
-  `stb_vorbis` to decode the complete OGG file into a PCM buffer before serving it.
-  This approach buffers the entire decoded audio in memory — a 10-minute stereo stem at
-  44.1 kHz decodes to roughly 100 MB of uncompressed PCM. For long-form content (classic
-  rock full-lengths, classical pieces) this causes memory pressure sufficient to prevent
-  playback. The existing input-size guard (`maxInputBytes`) measures the compressed OGG,
-  not the decoded output, and does not reliably protect against this. A streaming
-  transcoding architecture is required to support long-form content.
 
 - **AudioContext suspension after phone call.** A phone call interrupts the iOS audio
   session and leaves the WebView `AudioContext` in a suspended state. Pressing Play after

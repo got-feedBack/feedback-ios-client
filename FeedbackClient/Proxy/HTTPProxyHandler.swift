@@ -287,6 +287,14 @@ extension HTTPProxyHandler {
     /// acceptable because WKWebView buffers audio anyway, and for the other response
     /// types this proxy handles (JSON, album art, static assets) the bodies are small.
     ///
+    /// OGG audio is transcoded to WAV for WKWebView. The preferred path
+    /// (`OGGDecoder.StreamDecoder`) decodes incrementally: it commits an exact
+    /// `Content-Length` from the stream's up-front length, writes the WAV header,
+    /// then pumps PCM blocks straight to the connection — so the full decoded PCM
+    /// is never held in memory (see PLAN.md question O). If the stream's length
+    /// can't be read up front it falls back to the whole-file `decodeToWAV`, and
+    /// on any decode failure to serving the raw OGG body unchanged.
+    ///
     /// `Content-Length` is always rewritten to `body.count` rather than forwarded
     /// verbatim, because `data(for:)` transparently decompresses gzip/br-encoded
     /// bodies, which makes the upstream `Content-Length` stale when the server uses
@@ -326,14 +334,33 @@ extension HTTPProxyHandler {
         // Transcode OGG Vorbis → WAV for iOS WKWebView compatibility.
         // WKWebView does not support OGG Vorbis; stb_vorbis decodes to PCM
         // and we re-frame as WAV (RIFF/PCM), which iOS supports natively.
-        // Falls through to the raw OGG body on decode error or if the body
-        // exceeds OGGDecoder.maxInputBytes (serves unplayable audio rather
-        // than crashing).
         let mimeIsOGG = ((httpResponse.allHeaderFields["Content-Type"] as? String) ?? "")
             .lowercased().contains("ogg")
+        let isOGGAudio = pathIsOGG || mimeIsOGG
+
+        // Preferred path: incremental decode. The decoded PCM is never fully
+        // resident — the WAV header and exact Content-Length come from the
+        // stream's up-front length, then PCM blocks are pumped one at a time.
+        if isOGGAudio, let decoder = OGGDecoder.StreamDecoder(body) {
+            let headerData = buildResponseHeader(
+                from: httpResponse,
+                overrideContentType: "audio/wav",
+                contentLength: decoder.contentLength
+            )
+            try await send(data: headerData, to: connection)
+            try await send(data: decoder.wavHeader, to: connection)
+            while let chunk = decoder.nextChunk() {
+                try await send(data: chunk, to: connection)
+            }
+            return
+        }
+
+        // Fallback: whole-file decode when the stream length can't be read up
+        // front, or raw passthrough on decode failure / oversized input
+        // (serves unplayable audio rather than crashing).
         let overrideContentType: String?
         let finalBody: Data
-        if (pathIsOGG || mimeIsOGG), let wav = OGGDecoder.decodeToWAV(body) {
+        if isOGGAudio, let wav = OGGDecoder.decodeToWAV(body) {
             finalBody = wav
             overrideContentType = "audio/wav"
         } else {
@@ -341,18 +368,44 @@ extension HTTPProxyHandler {
             overrideContentType = nil
         }
 
-        // Build the response header block.
+        let headerData = buildResponseHeader(
+            from: httpResponse,
+            overrideContentType: overrideContentType,
+            contentLength: finalBody.count
+        )
+        try await send(data: headerData, to: connection)
+
+        // Relay the body in 64 KiB chunks. data(for:) has already buffered the full
+        // response; chunking avoids passing a single very-large Data to NWConnection.
+        var offset = finalBody.startIndex
+        while offset < finalBody.endIndex {
+            let chunkEnd = finalBody.index(
+                offset,
+                offsetBy: min(65536, finalBody.distance(from: offset, to: finalBody.endIndex))
+            )
+            try await send(data: finalBody[offset..<chunkEnd], to: connection)
+            offset = chunkEnd
+        }
+    }
+
+    /// Build the downstream HTTP/1.1 response header block from `httpResponse`.
+    ///
+    /// Headers suppressed and the reasons:
+    /// - `transfer-encoding`: URLSession de-chunks; forwarding "Identity" misleads the client.
+    /// - `content-encoding`: URLSession decompresses transparently; the upstream Content-Length
+    ///   reflects the encoded size, not the body we actually relay.
+    /// - `content-length`: rewritten to `contentLength` so the length is always accurate.
+    /// - `connection`, `keep-alive`: hop-by-hop; replaced by our own Connection: close.
+    /// - `content-type`: suppressed when `overrideContentType` is set (OGG→WAV) so we inject it.
+    private func buildResponseHeader(
+        from httpResponse: HTTPURLResponse,
+        overrideContentType: String?,
+        contentLength: Int
+    ) -> Data {
         var headerData = Data()
         let statusText = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
         headerData.append(Data("HTTP/1.1 \(httpResponse.statusCode) \(statusText)\r\n".utf8))
 
-        // Headers suppressed in the downstream response:
-        // - "transfer-encoding": URLSession de-chunks; forwarding "Identity" misleads the client.
-        // - "content-encoding": URLSession decompresses transparently; the upstream Content-Length
-        //   reflects the encoded size, not the decompressed body we actually relay.
-        // - "content-length": rewritten below using finalBody.count so the length is always accurate.
-        // - "connection", "keep-alive": hop-by-hop; replaced by our own Connection: close below.
-        // - "content-type": suppressed when transcoding OGG→WAV so we can inject the correct type.
         var suppressHeaders: Set<String> = [
             "transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive",
         ]
@@ -368,23 +421,10 @@ extension HTTPProxyHandler {
         if let ct = overrideContentType {
             headerData.append(Data("Content-Type: \(ct)\r\n".utf8))
         }
-        // Always add accurate Content-Length (finalBody.count) and Connection: close.
-        headerData.append(Data("Content-Length: \(finalBody.count)\r\n".utf8))
+        headerData.append(Data("Content-Length: \(contentLength)\r\n".utf8))
         headerData.append(Data("Connection: close\r\n".utf8))
         headerData.append(Data("\r\n".utf8))
-        try await send(data: headerData, to: connection)
-
-        // Relay the body in 64 KiB chunks. data(for:) has already buffered the full
-        // response; chunking avoids passing a single very-large Data to NWConnection.
-        var offset = finalBody.startIndex
-        while offset < finalBody.endIndex {
-            let chunkEnd = finalBody.index(
-                offset,
-                offsetBy: min(65536, finalBody.distance(from: offset, to: finalBody.endIndex))
-            )
-            try await send(data: finalBody[offset..<chunkEnd], to: connection)
-            offset = chunkEnd
-        }
+        return headerData
     }
 }
 

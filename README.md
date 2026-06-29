@@ -72,8 +72,10 @@ on first build. No other dependencies to install.
 
 - **OGG → WAV transcoding.** When the proxy detects an OGG audio response, it decodes
   it to WAV on-device using a vendored copy of `stb_vorbis` (public domain) before
-  forwarding it to the WebView. Instrument and microphone input is not touched — that
-  goes directly through WebKit's `getUserMedia` to feedBack's own JavaScript.
+  forwarding it to the WebView. Decoding is incremental — PCM is streamed to the WebView
+  one block at a time rather than buffered whole, so long stems play without a memory
+  spike. Instrument and microphone input is not touched — that goes directly through
+  WebKit's `getUserMedia` to feedBack's own JavaScript.
 
 ---
 
@@ -113,14 +115,6 @@ selection.
 ---
 
 ## Known limitations
-
-- **Long-form OGG stems do not play.** The OGG → WAV transcoding path buffers the
-  complete decoded audio in memory before serving it to the WebView. For long songs
-  (roughly 10 minutes or more — think full-length classic rock or classical pieces)
-  this causes excessive memory pressure and the audio will not play. The current size
-  guard is based on the compressed OGG input rather than the decoded output, so it
-  does not reliably protect against this. A streaming transcoding architecture is
-  needed to support long-form content. Tracked for a future release.
 
 - **AudioContext after phone call.** If a phone call interrupts an active session, iOS
   may leave the `AudioContext` inside the WebView suspended. Pressing Play produces no

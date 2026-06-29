@@ -62,4 +62,75 @@ final class OGGDecoderTests: XCTestCase {
         let oversized = Data(count: OGGDecoder.maxInputBytes + 1)
         XCTAssertNil(OGGDecoder.decodeToWAV(oversized))
     }
+
+    // MARK: - Streaming decode
+
+    /// The streaming decoder must produce the exact same bytes as the buffered
+    /// path: header first, then PCM in blocks, concatenating to one WAV.
+    func testStreamingDecodeMatchesBufferedOutput() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let expected = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg), "Expected stream open to succeed")
+
+        var streamed = decoder.wavHeader
+        while let chunk = decoder.nextChunk() {
+            streamed.append(chunk)
+        }
+
+        XCTAssertEqual(streamed, expected, "Streamed WAV must be byte-identical to buffered WAV")
+    }
+
+    /// The committed Content-Length must equal 44 + the actual PCM bytes emitted.
+    func testStreamingContentLengthMatchesEmittedBytes() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg))
+
+        XCTAssertEqual(decoder.contentLength, 44 + decoder.dataSize)
+
+        var emitted = decoder.wavHeader.count
+        while let chunk = decoder.nextChunk() {
+            emitted += chunk.count
+        }
+
+        XCTAssertEqual(emitted, decoder.contentLength,
+                       "Total bytes emitted (header + PCM) must equal the committed Content-Length")
+    }
+
+    /// tiny.ogg is mono 22050 Hz, 1 second → 44100 PCM bytes, 44144 total.
+    func testStreamingMetadataMatchesFixture() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg))
+
+        XCTAssertEqual(decoder.channels, 1)
+        XCTAssertEqual(decoder.sampleRate, 22050)
+        XCTAssertEqual(decoder.totalSamplesPerChannel, 22050)
+        XCTAssertEqual(decoder.dataSize, 44100)
+        XCTAssertEqual(decoder.contentLength, 44144)
+    }
+
+    /// A small chunk size must not change the concatenated output, only how many
+    /// blocks it arrives in.
+    func testStreamingSmallChunkSizeProducesSameOutput() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let expected = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+
+        // 1024-byte chunks → many nextChunk() calls across frame boundaries.
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg, chunkBytes: 1024))
+        var streamed = decoder.wavHeader
+        var chunks = 0
+        while let chunk = decoder.nextChunk() {
+            streamed.append(chunk)
+            chunks += 1
+        }
+
+        XCTAssertGreaterThan(chunks, 1, "Small chunk size should yield multiple blocks")
+        XCTAssertEqual(streamed, expected)
+    }
+
+    /// Garbage input must fail to open rather than crash.
+    func testStreamingInvalidDataReturnsNil() {
+        let garbage = Data("this is not an ogg file".utf8)
+        XCTAssertNil(OGGDecoder.StreamDecoder(garbage))
+    }
 }
