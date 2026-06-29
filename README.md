@@ -6,7 +6,7 @@ Native iOS companion app for the feedBack server.
 
 ## What this is
 
-[feedBack](https://github.com/TODO) is a self-contained web application for interactive
+feedBack is a self-contained web application for interactive
 music notation and practice, extended by a plugin system. It runs on your local network
 and is accessed through a browser.
 
