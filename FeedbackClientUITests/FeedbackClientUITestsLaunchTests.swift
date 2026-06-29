@@ -3,8 +3,6 @@
 //  FeedbackClientUITests
 //
 
-//
-
 import XCTest
 
 final class FeedbackClientUITestsLaunchTests: XCTestCase {
