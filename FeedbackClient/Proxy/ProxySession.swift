@@ -168,6 +168,13 @@ private func readHTTPRequestForRouting(from connection: NWConnection) async thro
         }
         .first ?? 0
 
+    // Reject an oversized body before buffering it — same ceiling as the
+    // HTTPProxyHandler reader (shared constant). On the routing path there is no
+    // HTTP response to write; the caller cancels the connection on a thrown error.
+    guard contentLength <= HTTPProxyHandler.maxRequestBodyBytes else {
+        throw ProxyRoutingError.bodyTooLarge
+    }
+
     var body = Data(bodyStart)
     while body.count < contentLength {
         let chunk = try await receiveRoutingChunk(from: connection)
@@ -194,4 +201,5 @@ private func receiveRoutingChunk(from connection: NWConnection) async throws -> 
 private enum ProxyRoutingError: Error {
     case requestTooLarge
     case malformedRequest
+    case bodyTooLarge
 }

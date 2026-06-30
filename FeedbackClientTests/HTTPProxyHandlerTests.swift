@@ -400,6 +400,31 @@ final class HTTPProxyHandlerTests: XCTestCase {
         XCTAssertTrue(responseStr.hasSuffix("Hello, feedBack!"), "Body must be relayed intact")
     }
 
+    func testOversizedContentLengthReturns413() async throws {
+        // A declared body over maxRequestBodyBytes must be rejected before any of
+        // it is read — so no upstream handler is configured; the request must never
+        // reach it. Sending only the headers (no body) is enough: the upfront guard
+        // throws as soon as Content-Length is parsed.
+        let (client, server) = try await makeConnectedTCPPair()
+        let handler = HTTPProxyHandler(upstreamBaseURL: URL(string: "http://127.0.0.1:8000")!)
+        let session = makeMockSession()
+        let handlerTask = Task { await handler.handle(server, urlSession: session) }
+        defer { handlerTask.cancel() }
+
+        await Task.yield()
+        let oversized = HTTPProxyHandler.maxRequestBodyBytes + 1
+        let request = "POST /upload HTTP/1.1\r\nHost: localhost:8443\r\nContent-Length: \(oversized)\r\n\r\n"
+        try await send(Data(request.utf8), on: client)
+
+        let response = await receiveAll(from: client)
+        let responseStr = String(data: response, encoding: .utf8) ?? ""
+
+        XCTAssertTrue(
+            responseStr.hasPrefix("HTTP/1.1 413"),
+            "Oversized Content-Length must yield 413 Payload Too Large; got: \(responseStr.prefix(40))"
+        )
+    }
+
     func testRelayResponseWithoutContentLength() async throws {
         // Simulates the SSE scan-status endpoint: no Content-Length from upstream.
         // data(for:) buffers the full body before writing; the handler always adds
