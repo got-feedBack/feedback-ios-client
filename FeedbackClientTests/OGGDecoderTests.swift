@@ -63,6 +63,17 @@ final class OGGDecoderTests: XCTestCase {
         XCTAssertNil(OGGDecoder.decodeToWAV(oversized))
     }
 
+    /// `maxDecodedBytes` must stay below the 32-bit RIFF/WAV size ceiling so that
+    /// `UInt32(36 + dataSize)` in the WAV header can never trap. Both the streaming
+    /// and fallback decoded-size caps rely on this bound; a future bump of the
+    /// constant above the ceiling would silently reintroduce the overflow crash.
+    func testMaxDecodedBytesStaysWithinRIFFCeiling() {
+        XCTAssertLessThanOrEqual(
+            OGGDecoder.maxDecodedBytes + 36, Int(UInt32.max),
+            "maxDecodedBytes must leave room for the 36-byte RIFF prefix within UInt32"
+        )
+    }
+
     // MARK: - Streaming decode
 
     /// The streaming decoder must produce the exact same bytes as the buffered
