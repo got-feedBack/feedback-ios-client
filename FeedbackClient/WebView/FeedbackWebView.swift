@@ -68,13 +68,22 @@ private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
 /// WebKit calling back on a nil delegate.
 final class FeedbackUIDelegate: NSObject, WKUIDelegate {
 
-    /// Grants microphone capture permission unconditionally.
+    /// Grants microphone capture; defers camera capture to the iOS system prompt.
     ///
-    /// feedBack's note-detection plugin calls `navigator.mediaDevices.getUserMedia({audio:true})`.
-    /// Without this delegate the WKWebView presents a system dialog on every navigation
-    /// or silently denies depending on the iOS version. The OS-level microphone permission
-    /// (governed by `NSMicrophoneUsageDescription`) is checked by iOS before this delegate
-    /// is consulted; granting here only takes effect after the user has approved OS access.
+    /// feedBack's note-detection plugin calls `navigator.mediaDevices.getUserMedia({audio:true})`,
+    /// which WebKit maps to `.microphone` regardless of the physical audio interface
+    /// (built-in mic, USB/line-in, BLE). That is the only type feedBack core requests
+    /// today, so it is granted outright. Camera capture is never requested by core, so
+    /// `.camera`/`.cameraAndMicrophone` are returned as `.prompt` rather than granted:
+    /// a request could come from a community plugin we don't yet know about, and
+    /// `.prompt` puts the user in the loop instead of granting silently or — with
+    /// `.deny` — failing in a way that is painful to diagnose.
+    ///
+    /// The OS-level permissions (`NSMicrophoneUsageDescription`, `NSCameraUsageDescription`)
+    /// are checked by iOS *before* this delegate is consulted; the decisions here only
+    /// take effect after the user has approved OS access. `NSCameraUsageDescription` is
+    /// present in Info.plist so the camera prompt can actually appear if a plugin ever
+    /// needs it — without it, iOS denies camera at the TCC layer before WebKit asks.
     ///
     /// Implemented as the async variant (`decideMediaCapturePermissionsFor`) rather than
     /// the callback-based `requestMediaCapturePermissionFor`. On the iOS 26.5 SDK the async
@@ -88,6 +97,13 @@ final class FeedbackUIDelegate: NSObject, WKUIDelegate {
         initiatedBy frame: WKFrameInfo,
         type: WKMediaCaptureType
     ) async -> WKPermissionDecision {
-        .grant
+        switch type {
+        case .microphone:
+            return .grant
+        case .camera, .cameraAndMicrophone:
+            return .prompt
+        @unknown default:
+            return .prompt
+        }
     }
 }
