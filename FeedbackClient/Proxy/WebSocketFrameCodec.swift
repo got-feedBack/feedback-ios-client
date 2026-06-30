@@ -32,6 +32,12 @@ struct WSFrame: Sendable {
 /// `WebSocketProxyHandler` on the `NWConnection` (client) side.
 enum WebSocketFrameCodec {
 
+    /// Maximum payload length accepted by `parseFrame` (16 MiB).
+    ///
+    /// RFC 6455 permits frames up to 2^63-1 bytes. We cap here to prevent OOM
+    /// from a single malformed or malicious frame before any allocation occurs.
+    static let maxPayloadBytes = 16 * 1024 * 1024
+
     // MARK: - Parsing (client → proxy, frames may be masked)
 
     /// Parse one WebSocket frame from the front of `buffer`.
@@ -70,6 +76,10 @@ enum WebSocketFrameCodec {
             for i in 0..<8 {
                 length = (length << 8) | Int(buffer[buffer.startIndex + 2 + i])
             }
+            // RFC 6455 §5.2: the MSB of the 8-byte field MUST be 0.
+            // A set MSB yields a negative Int on 64-bit; a huge positive value
+            // would allocate gigabytes before we could check. Reject both.
+            guard length >= 0, length <= maxPayloadBytes else { return nil }
             payloadLength = length
             headerSize = 10
         default:
@@ -93,7 +103,12 @@ enum WebSocketFrameCodec {
                 buffer[maskStart + 3]
             )
             for i in payload.indices {
-                payload[i] ^= [mask.0, mask.1, mask.2, mask.3][i % 4]
+                switch i % 4 {
+                case 0: payload[i] ^= mask.0
+                case 1: payload[i] ^= mask.1
+                case 2: payload[i] ^= mask.2
+                default: payload[i] ^= mask.3
+                }
             }
         }
 

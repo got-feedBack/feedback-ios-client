@@ -103,6 +103,29 @@ final class WebSocketFrameCodecTests: XCTestCase {
         XCTAssertEqual(result.1, 10 + payloadSize)  // 10-byte header + payload
     }
 
+    // MARK: - parseFrame: 64-bit extended length safety
+
+    func testParseFrame64BitNegativeLengthReturnsNil() {
+        // MSB of the 8-byte field set → would produce a negative Int on 64-bit.
+        // RFC 6455 §5.2 requires this bit to be 0; parser must reject without allocating.
+        let buf = Data([
+            0x82,                                               // FIN=1, opcode=binary
+            0x7F,                                               // MASK=0, len7=127
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   // MSB set → negative Int
+        ])
+        XCTAssertNil(WebSocketFrameCodec.parseFrame(from: buf))
+    }
+
+    func testParseFrame64BitOversizedLengthReturnsNil() {
+        // Payload length one byte above maxPayloadBytes must be rejected before allocation.
+        let oversized = WebSocketFrameCodec.maxPayloadBytes + 1
+        var buf = Data([0x82, 0x7F])
+        for shift in stride(from: 56, through: 0, by: -8) {
+            buf.append(UInt8((oversized >> shift) & 0xFF))
+        }
+        XCTAssertNil(WebSocketFrameCodec.parseFrame(from: buf))
+    }
+
     // MARK: - parseFrame: close frame
 
     func testParseFrameCloseFrameWithStatusCode() throws {

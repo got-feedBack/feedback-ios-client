@@ -29,6 +29,13 @@ import Network
 struct WebSocketProxyHandler {
     let upstreamBaseURL: URL
 
+    /// Maximum bytes buffered while waiting for a complete frame from the client.
+    ///
+    /// Matches `WebSocketFrameCodec.maxPayloadBytes` plus enough headroom for the
+    /// largest possible frame header (10-byte extended + 4-byte mask = 14 bytes)
+    /// and one full 65 536-byte receive chunk already in flight.
+    private static let maxFrameBufferBytes = WebSocketFrameCodec.maxPayloadBytes + 65_536
+
     /// Relay frames between the already-handshaked client connection and the
     /// upstream WebSocket endpoint at `path`.
     ///
@@ -93,11 +100,15 @@ struct WebSocketProxyHandler {
         while !Task.isCancelled {
             let chunk = await receiveChunk(from: connection)
             if chunk.isEmpty { break }
+            // Disconnect if the client is forcing more buffering than one max frame.
+            guard frameBuffer.count + chunk.count <= Self.maxFrameBufferBytes else { break }
             frameBuffer.append(chunk)
 
-            // Parse as many complete frames as the buffer contains.
-            while let (frame, consumed) = WebSocketFrameCodec.parseFrame(from: frameBuffer) {
-                frameBuffer = Data(frameBuffer.dropFirst(consumed))
+            // Track how many bytes have been consumed so we can trim in one pass
+            // rather than copying the entire remaining buffer after each frame.
+            var offset = 0
+            while let (frame, consumed) = WebSocketFrameCodec.parseFrame(from: frameBuffer.dropFirst(offset)) {
+                offset += consumed
 
                 switch frame.opcode {
                 case .text:
@@ -124,6 +135,7 @@ struct WebSocketProxyHandler {
                     break
                 }
             }
+            if offset > 0 { frameBuffer.removeFirst(offset) }
         }
     }
 
