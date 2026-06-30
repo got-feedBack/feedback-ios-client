@@ -12,6 +12,8 @@ enum HTTPProxyHandlerError: Error, LocalizedError {
     case invalidRequest(String)
     /// A valid upstream URL could not be constructed from the request path and the configured base URL.
     case upstreamURLConstruction(String)
+    /// The declared request body exceeds `HTTPProxyHandler.maxRequestBodyBytes`.
+    case requestBodyTooLarge(limit: Int)
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +21,18 @@ enum HTTPProxyHandlerError: Error, LocalizedError {
             return "Invalid HTTP request: \(reason)"
         case .upstreamURLConstruction(let reason):
             return "Could not construct upstream URL: \(reason)"
+        case .requestBodyTooLarge(let limit):
+            return "Request body exceeds the \(limit)-byte limit"
+        }
+    }
+
+    /// The downstream HTTP status to return for this error.
+    var httpStatus: Int {
+        switch self {
+        case .requestBodyTooLarge:
+            return 413   // Payload Too Large
+        case .invalidRequest, .upstreamURLConstruction:
+            return 400
         }
     }
 }
@@ -47,6 +61,14 @@ struct ParsedHTTPRequest: Sendable {
 /// `Transfer-Encoding: chunked` responses transparently (see PLAN.md Question H);
 /// the handler does not attempt to preserve or re-emit raw chunk framing.
 struct HTTPProxyHandler {
+    /// Upper bound on a buffered request body (256 MiB). The body is held fully
+    /// in memory before being forwarded upstream; this caps a runaway or
+    /// mis-declared `Content-Length` so a single request cannot pin arbitrary
+    /// memory on-device. A generous ceiling — it bounds abuse, not legitimate
+    /// uploads. Shared by both request readers (this one and `ProxySession`'s
+    /// routing reader) so the limit stays consistent.
+    static let maxRequestBodyBytes = 256 * 1024 * 1024
+
     let upstreamBaseURL: URL
 
     /// Optional sink for non-fatal decode warnings — currently an OGG stem that
@@ -82,7 +104,7 @@ struct HTTPProxyHandler {
             let rawRequest = try await readRawRequest(from: connection)
             try await processRequest(rawRequest, on: connection, urlSession: urlSession)
         } catch let error as HTTPProxyHandlerError {
-            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription)
+            await writeErrorResponse(to: connection, status: error.httpStatus, message: error.localizedDescription)
         } catch {
             await writeErrorResponse(
                 to: connection, status: 502,
@@ -104,7 +126,7 @@ struct HTTPProxyHandler {
         do {
             try await processRequest(rawRequest, on: connection, urlSession: urlSession)
         } catch let error as HTTPProxyHandlerError {
-            await writeErrorResponse(to: connection, status: 400, message: error.localizedDescription)
+            await writeErrorResponse(to: connection, status: error.httpStatus, message: error.localizedDescription)
         } catch {
             await writeErrorResponse(
                 to: connection, status: 502,
@@ -163,6 +185,13 @@ extension HTTPProxyHandler {
             guard name.lowercased() == "content-length" else { return nil }
             return Int(value)
         }.first ?? 0
+
+        // Reject an oversized body before buffering any of it. The loop below is
+        // bounded by contentLength, so capping the declared length here is what
+        // prevents a runaway upload from pinning memory.
+        guard contentLength <= HTTPProxyHandler.maxRequestBodyBytes else {
+            throw HTTPProxyHandlerError.requestBodyTooLarge(limit: HTTPProxyHandler.maxRequestBodyBytes)
+        }
 
         var body = Data(bodyStart)
         while body.count < contentLength {
