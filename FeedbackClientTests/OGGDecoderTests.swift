@@ -133,4 +133,17 @@ final class OGGDecoderTests: XCTestCase {
         let garbage = Data("this is not an ogg file".utf8)
         XCTAssertNil(OGGDecoder.StreamDecoder(garbage))
     }
+
+    /// A clean decode that reaches the promised total must leave `didTruncate`
+    /// false — the flag only flips on a mid-stream short read, so a healthy file
+    /// must never trigger the dropout banner.
+    func testStreamingCleanDecodeDoesNotFlagTruncation() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg))
+
+        while decoder.nextChunk() != nil { }
+
+        XCTAssertFalse(decoder.didTruncate,
+                       "A clean decode to the promised total must not flag truncation")
+    }
 }

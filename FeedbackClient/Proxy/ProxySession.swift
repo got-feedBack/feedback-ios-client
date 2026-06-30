@@ -32,9 +32,16 @@ actor ProxySession {
     ///     `HTTPProxyHandler.init(upstreamBaseURL:)`.
     ///   - urlSession: `URLSession` used for upstream HTTP and WebSocket connections.
     ///     Defaults to `.shared`. Inject a session backed by `MockURLProtocol` in tests.
-    init(upstreamBaseURL: URL, urlSession: URLSession = .shared) {
+    ///   - onDecodeWarning: Optional sink for non-fatal OGG decode warnings, forwarded
+    ///     to `HTTPProxyHandler`. Invoked off the main actor — the receiver must hop to
+    ///     `@MainActor` for UI. Defaults to `nil`.
+    init(
+        upstreamBaseURL: URL,
+        urlSession: URLSession = .shared,
+        onDecodeWarning: (@Sendable (String) -> Void)? = nil
+    ) {
         self.upstreamBaseURL = upstreamBaseURL
-        handler = HTTPProxyHandler(upstreamBaseURL: upstreamBaseURL)
+        handler = HTTPProxyHandler(upstreamBaseURL: upstreamBaseURL, onDecodeWarning: onDecodeWarning)
         self.urlSession = urlSession
     }
 
