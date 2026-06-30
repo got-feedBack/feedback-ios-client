@@ -22,22 +22,24 @@ final class FeedbackWebViewTests: XCTestCase {
 
     // MARK: - WKUIDelegate tests
 
-    /// Verifies that `FeedbackUIDelegate` returns `.grant` for any media capture request.
+    /// Verifies `FeedbackUIDelegate`'s per-type media-capture decision: `.microphone`
+    /// is granted, while `.camera` and `.cameraAndMicrophone` fall back to `.prompt`
+    /// (the iOS system dialog) rather than being granted or silently denied.
     ///
     /// `WKSecurityOrigin` and `WKFrameInfo` have no public initializers and cannot be
     /// instantiated in test code. The delegate implementation ignores both parameters
-    /// and returns `.grant` unconditionally, so we provide stubs by reinterpreting
-    /// live `NSObject` pointers via `Unmanaged` / `UnsafeRawPointer`.
+    /// and decides purely on `type`, so we provide stubs by reinterpreting live
+    /// `NSObject` pointers via `Unmanaged` / `UnsafeRawPointer`.
     ///
     /// `unsafeBitCast(NSObject(), to: WKSecurityOrigin.self)` triggers a compiler
     /// warning ("can be replaced with `unsafeDowncast`"), but `unsafeDowncast` would
     /// trip its debug precondition because `NSObject()` is not a `WKSecurityOrigin`.
     /// Routing through `Unmanaged` avoids both the warning and the debug assertion.
     ///
-    /// SAFETY: the delegate body returns `.grant` without calling any method on `origin`
-    /// or `frame`. No ObjC messaging to these stubs occurs after the pointer reinterpret.
+    /// SAFETY: the delegate body decides on `type` without calling any method on
+    /// `origin` or `frame`. No ObjC messaging to these stubs occurs after the reinterpret.
     @MainActor
-    func testMediaCapturePermissionDecisionReceivesGrant() async {
+    func testMediaCapturePermissionDecisionPerType() async {
         let delegate = FeedbackUIDelegate()
 
         let origObj1 = NSObject()
@@ -51,16 +53,25 @@ final class FeedbackWebViewTests: XCTestCase {
 
         let webView = WKWebView()
 
-        let decision = await delegate.webView(
-            webView,
-            decideMediaCapturePermissionsFor: stubOrigin,
-            initiatedBy: stubFrame,
-            type: .microphone
-        )
+        func decision(for type: WKMediaCaptureType) async -> WKPermissionDecision {
+            await delegate.webView(
+                webView,
+                decideMediaCapturePermissionsFor: stubOrigin,
+                initiatedBy: stubFrame,
+                type: type
+            )
+        }
 
-        XCTAssertEqual(decision, .grant)
-        // Keep origObj1 / origObj2 alive past the await so the stubs remain valid
-        // across the async suspension point.
+        let mic = await decision(for: .microphone)
+        let camera = await decision(for: .camera)
+        let both = await decision(for: .cameraAndMicrophone)
+
+        XCTAssertEqual(mic, .grant, "microphone-only capture must be granted")
+        XCTAssertEqual(camera, .prompt, "camera capture must defer to the system prompt")
+        XCTAssertEqual(both, .prompt, "camera+mic capture must defer to the system prompt")
+
+        // Keep origObj1 / origObj2 alive past the awaits so the stubs remain valid
+        // across the async suspension points.
         withExtendedLifetime((origObj1, origObj2)) {}
     }
 }

@@ -51,6 +51,8 @@
 	<string>fee[dB]ack needs local network access to discover and connect to the feedBack server on your Wi-Fi network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>fee[dB]ack needs microphone access for live note detection.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>fee[dB]ack only uses the camera if a plugin you enable requests it; it is never used by default.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>fee[dB]ack uses Bluetooth to connect BLE MIDI keyboards and controllers.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
