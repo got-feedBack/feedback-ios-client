@@ -73,6 +73,14 @@ enum OGGDecoder {
         private var emittedPerChannel = 0
         private var exhausted = false
 
+        /// `true` once the decoder stopped producing samples before the promised
+        /// total — i.e. a corrupt/truncated frame mid-stream whose tail was
+        /// silence-padded. Distinct from a clean EOF (which lands exactly at the
+        /// total and leaves this `false`). Read it *after* the `nextChunk()` loop
+        /// completes so the caller can surface a non-fatal "audio had a dropout"
+        /// notice without disturbing the committed `Content-Length`.
+        private(set) var didTruncate = false
+
         /// Open `data` (a complete OGG bitstream). Returns `nil` if the stream
         /// cannot be opened or its total length cannot be determined — the
         /// caller should fall back to `decodeToWAV`.
@@ -150,9 +158,11 @@ enum OGGDecoder {
                     // corrupt/truncated frame — distinct from a clean EOF, which lands
                     // exactly at the total. The tail is silence-padded either way (to
                     // honour the committed Content-Length); log so a mid-song dropout is
-                    // diagnosable rather than silent.
+                    // diagnosable rather than silent, and flag it so the caller can
+                    // surface a non-fatal notice after the stream completes.
                     let producedPerChannel = emittedPerChannel + got
                     if producedPerChannel < totalSamplesPerChannel {
+                        didTruncate = true
                         print("[OGGDecoder] decode stopped early at \(producedPerChannel)/\(totalSamplesPerChannel) samples/ch; padding remainder with silence")
                     }
                 }

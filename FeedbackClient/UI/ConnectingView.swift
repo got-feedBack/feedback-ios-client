@@ -1,6 +1,7 @@
 // ConnectingView.swift
 // FeedbackClient
 
+import Combine
 import SwiftUI
 import WebKit
 import Security
@@ -55,6 +56,10 @@ struct ConnectingView: View {
     /// against firing on the initial `.active` state when the view first appears.
     @State private var wasBackgrounded = false
 
+    /// Holds the transient "audio dropout" banner text. Driven by the proxy's
+    /// `onDecodeWarning` sink; auto-dismisses and re-arms per stem.
+    @StateObject private var decodeBanner = DecodeWarningBanner()
+
     @Environment(\.dismiss) private var dismiss
 
     // MARK: - Body
@@ -108,6 +113,13 @@ struct ConnectingView: View {
         .navigationTitle(titleForState)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(toolbarVisibilityForState, for: .navigationBar)
+        .overlay(alignment: .top) {
+            if let message = decodeBanner.message {
+                decodeBannerView(message)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: decodeBanner.message)
         .task(id: reconnectID) {
             // When reconnectID changes, SwiftUI cancels the previous task automatically,
             // then starts a fresh one here. startSession() stops any live ProxySession
@@ -158,6 +170,26 @@ struct ConnectingView: View {
         return .visible
     }
 
+    /// Transient top banner for a non-fatal decode dropout. Tapping dismisses it
+    /// early; otherwise `DecodeWarningBanner` clears it after a few seconds.
+    private func decodeBannerView(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .onTapGesture { decodeBanner.dismiss() }
+        .accessibilityIdentifier("decodeWarningBanner")
+    }
+
     // MARK: - Session lifecycle
 
     private func startSession() async {
@@ -187,7 +219,12 @@ struct ConnectingView: View {
             return
         }
 
-        let ps = ProxySession(upstreamBaseURL: upstreamURL)
+        // Capture the banner reference (a @MainActor class, hence Sendable) rather
+        // than the view, so the @Sendable warning sink stays concurrency-clean.
+        let banner = decodeBanner
+        let ps = ProxySession(upstreamBaseURL: upstreamURL, onDecodeWarning: { message in
+            Task { @MainActor in banner.show(message) }
+        })
         session = ps
 
         // Build the WKWebView and transition to .ready before awaiting start().
@@ -229,6 +266,42 @@ struct ConnectingView: View {
             // These are non-recoverable without investigating the device Keychain.
             state = .failed(error.localizedDescription)
         }
+    }
+}
+
+// MARK: - Decode warning banner state
+
+/// Drives the transient "audio dropout" banner in `ConnectingView`.
+///
+/// `@MainActor`-isolated, so it is implicitly `Sendable` and can be captured by
+/// the proxy's `@Sendable` `onDecodeWarning` sink. Each `show(_:)` replaces the
+/// current message and re-arms the auto-dismiss timer, so a burst of dropouts
+/// (one per corrupt stem) collapses into a single rolling banner rather than a
+/// stack of modals.
+@MainActor
+final class DecodeWarningBanner: ObservableObject {
+    @Published var message: String?
+
+    /// Monotonic token so a later `show(_:)` cancels an earlier pending dismissal.
+    private var token = 0
+
+    /// Seconds the banner stays visible after the most recent warning.
+    private let visibleDuration: Duration = .seconds(5)
+
+    func show(_ text: String) {
+        message = text
+        token += 1
+        let current = token
+        Task {
+            try? await Task.sleep(for: visibleDuration)
+            // Only clear if no newer warning arrived in the meantime.
+            if token == current { message = nil }
+        }
+    }
+
+    func dismiss() {
+        token += 1   // invalidate any pending auto-dismiss
+        message = nil
     }
 }
 

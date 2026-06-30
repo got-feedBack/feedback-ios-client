@@ -49,8 +49,17 @@ struct ParsedHTTPRequest: Sendable {
 struct HTTPProxyHandler {
     let upstreamBaseURL: URL
 
-    init(upstreamBaseURL: URL) {
+    /// Optional sink for non-fatal decode warnings — currently an OGG stem that
+    /// truncated mid-stream and was silence-padded (see `OGGDecoder.StreamDecoder`).
+    /// The stream is always completed cleanly first; this only reports that a
+    /// dropout happened. Invoked off the main actor, so the receiver must hop to
+    /// `@MainActor` for any UI update (mirrors the `NWConnection`/`URLSession`
+    /// callback convention used elsewhere — see CLAUDE.md pitfall #3).
+    let onDecodeWarning: (@Sendable (String) -> Void)?
+
+    init(upstreamBaseURL: URL, onDecodeWarning: (@Sendable (String) -> Void)? = nil) {
         self.upstreamBaseURL = upstreamBaseURL
+        self.onDecodeWarning = onDecodeWarning
     }
 
     /// Handle one HTTP request/response cycle on `connection`.
@@ -351,6 +360,13 @@ extension HTTPProxyHandler {
             try await send(data: decoder.wavHeader, to: connection)
             while let chunk = decoder.nextChunk() {
                 try await send(data: chunk, to: connection)
+            }
+            // The full Content-Length has now been emitted (silence-padded if the
+            // decode truncated). Report the dropout only after a clean completion,
+            // so surfacing it never interferes with the committed response.
+            if decoder.didTruncate {
+                let name = request.url?.lastPathComponent ?? "an audio file"
+                onDecodeWarning?("Audio dropout in \(name) — part of the file was corrupt and played as silence.")
             }
             return
         }
