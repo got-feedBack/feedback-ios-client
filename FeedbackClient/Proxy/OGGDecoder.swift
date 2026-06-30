@@ -176,7 +176,8 @@ enum OGGDecoder {
     // MARK: - Buffered decode (fallback)
 
     /// Decode `data` (OGG Vorbis) and return a WAV-wrapped PCM buffer, or `nil`
-    /// if decoding fails or `data.count > maxInputBytes`.
+    /// if decoding fails, `data.count > maxInputBytes`, or the decoded PCM would
+    /// exceed `maxDecodedBytes`.
     ///
     /// Allocates the entire decoded PCM at once. Prefer `StreamDecoder`; this
     /// path remains for streams whose length cannot be read up front.
@@ -202,6 +203,17 @@ enum OGGDecoder {
         defer { free(pcm) }
 
         let totalSamples = Int(samplesPerChannel) * Int(channels)  // interleaved
+
+        // Cap the *decoded* size, mirroring the streaming path's maxDecodedBytes
+        // guard. The input cap above bounds only the compressed bytes; a small,
+        // highly-compressed stream can still decode to gigabytes. decodeToWAV only
+        // learns the decoded size after feedbc_ogg_decode returns, so the check
+        // lands here — before buildWAV's one-shot allocation. This bounds that
+        // single allocation and keeps 36 + dataSize within the 32-bit RIFF size
+        // fields, so the UInt32(36 + dataSize) conversion in wavHeader cannot trap.
+        // On overflow the caller (HTTPProxyHandler) serves the raw OGG unchanged.
+        guard totalSamples * 2 <= maxDecodedBytes else { return nil }
+
         return buildWAV(
             pcm: pcm,
             totalSamples: totalSamples,
