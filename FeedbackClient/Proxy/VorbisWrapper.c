@@ -85,6 +85,10 @@ void *feedbc_ogg_open(
 }
 
 int feedbc_ogg_read(void *handle, short *buffer, int num_shorts) {
+    // Mirror feedbc_ogg_close's NULL guard. Returning 0 ("no samples produced")
+    // is the same sentinel the Swift caller treats as a short read, so a NULL
+    // handle degrades to silence-padding rather than a crash.
+    if (!handle) return 0;
     feedbc_ogg_stream *s = (feedbc_ogg_stream *)handle;
     return stb_vorbis_get_samples_short_interleaved(s->v, s->channels, buffer, num_shorts);
 }
