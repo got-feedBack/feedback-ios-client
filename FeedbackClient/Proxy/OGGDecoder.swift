@@ -81,6 +81,13 @@ enum OGGDecoder {
         /// notice without disturbing the committed `Content-Length`.
         private(set) var didTruncate = false
 
+        /// Reused decode scratch, sized to one full chunk and allocated once in
+        /// `init`. Holding it across calls avoids re-allocating and re-zeroing a
+        /// fresh buffer on every block; only the silence-pad regions (a short final
+        /// read, or post-exhaustion blocks) are zeroed, and the hot full-read path
+        /// is fully overwritten by the decoder so it needs no zeroing at all.
+        private var scratch: [Int16]
+
         /// Open `data` (a complete OGG bitstream). Returns `nil` if the stream
         /// cannot be opened or its total length cannot be determined — the
         /// caller should fall back to `decodeToWAV`.
@@ -126,10 +133,11 @@ enum OGGDecoder {
             // At least one frame per chunk so progress is always made.
             let frames = max(1, chunkBytes / (Int(ch) * 2))
             self.chunkFramesPerChannel = frames
+            // One full chunk's worth of interleaved shorts, reused by nextChunk().
+            self.scratch = [Int16](repeating: 0, count: frames * Int(ch))
             self.wavHeader = OGGDecoder.wavHeader(
                 dataSize: dataSize, channels: Int(ch), sampleRate: Int(sr)
             )
-            // `dataSize` above is the local computed earlier in init, not self.dataSize.
         }
 
         deinit {
@@ -145,31 +153,46 @@ enum OGGDecoder {
 
             let wantPerChannel = min(chunkFramesPerChannel, remaining)
             let shortsWanted = wantPerChannel * channels
-            // Pre-zeroed: any tail the decoder fails to fill stays as silence.
-            var buffer = [Int16](repeating: 0, count: shortsWanted)
+            let producedBefore = emittedPerChannel
 
-            if !exhausted {
-                let got = buffer.withUnsafeMutableBufferPointer { buf -> Int in
-                    Int(feedbc_ogg_read(handle, buf.baseAddress, Int32(shortsWanted)))
-                }
-                if got < wantPerChannel {
-                    exhausted = true
-                    // A short read before the promised total means stb_vorbis hit a
-                    // corrupt/truncated frame — distinct from a clean EOF, which lands
-                    // exactly at the total. The tail is silence-padded either way (to
-                    // honour the committed Content-Length); log so a mid-song dropout is
-                    // diagnosable rather than silent, and flag it so the caller can
-                    // surface a non-fatal notice after the stream completes.
-                    let producedPerChannel = emittedPerChannel + got
-                    if producedPerChannel < totalSamplesPerChannel {
-                        didTruncate = true
-                        print("[OGGDecoder] decode stopped early at \(producedPerChannel)/\(totalSamplesPerChannel) samples/ch; padding remainder with silence")
+            // Decode (or silence-fill) into the reused scratch's leading region.
+            // The returned Data is an independent copy, so reusing scratch across
+            // calls is safe even though the previous chunk's send may still be
+            // in flight.
+            let chunk = scratch.withUnsafeMutableBufferPointer { buf -> Data in
+                let region = UnsafeMutableBufferPointer(rebasing: buf[0..<shortsWanted])
+                if exhausted {
+                    // Past the corrupt frame: the whole block is silence.
+                    region.update(repeating: 0)
+                } else {
+                    let got = Int(feedbc_ogg_read(handle, region.baseAddress, Int32(shortsWanted)))
+                    let filled = max(0, got) * channels
+                    if filled < shortsWanted {
+                        // Zero only the tail the decoder didn't write — scratch may
+                        // hold stale samples from a previous, larger block.
+                        UnsafeMutableBufferPointer(rebasing: region[filled..<shortsWanted])
+                            .update(repeating: 0)
+                    }
+                    if got < wantPerChannel {
+                        exhausted = true
+                        // A short read before the promised total means stb_vorbis hit a
+                        // corrupt/truncated frame — distinct from a clean EOF, which lands
+                        // exactly at the total. The tail is silence-padded either way (to
+                        // honour the committed Content-Length); log so a mid-song dropout is
+                        // diagnosable rather than silent, and flag it so the caller can
+                        // surface a non-fatal notice after the stream completes.
+                        let producedPerChannel = producedBefore + max(0, got)
+                        if producedPerChannel < totalSamplesPerChannel {
+                            didTruncate = true
+                            print("[OGGDecoder] decode stopped early at \(producedPerChannel)/\(totalSamplesPerChannel) samples/ch; padding remainder with silence")
+                        }
                     }
                 }
+                return Data(buffer: region)
             }
 
             emittedPerChannel += wantPerChannel
-            return buffer.withUnsafeBytes { Data($0) }
+            return chunk
         }
     }
 
