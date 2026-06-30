@@ -129,7 +129,6 @@ enum OGGDecoder {
             self.wavHeader = OGGDecoder.wavHeader(
                 dataSize: dataSize, channels: Int(ch), sampleRate: Int(sr)
             )
-            // `dataSize` above is the local computed earlier in init, not self.dataSize.
         }
 
         deinit {
