@@ -381,16 +381,20 @@ extension HTTPProxyHandler {
         // stream's up-front length, then PCM blocks are pumped one at a time.
         if isOGGAudio, let decoder = OGGDecoder.StreamDecoder(body) {
             let total = decoder.contentLength
-            // Honour a client byte Range over the VIRTUAL WAV (44-byte header +
-            // linear PCM): 206 + Content-Range, streaming only the requested
-            // slice, with the decoder seeking to the target sample instead of
-            // decoding from 0. This makes stem seeks O(1). stb_vorbis still needs
-            // the whole OGG (fetched above; upstream Range was stripped), but the
-            // decoded PCM stays block-bounded. Absent/invalid Range → full 200.
-            // Both carry Accept-Ranges so clients know range requests work.
-            if let range = HTTPProxyHandler.parseByteRange(
+            // Range/206 is only safe when we hold the WHOLE OGG. We strip the
+            // client's upstream Range (so upstream returns a full body) ONLY for
+            // `.ogg` paths; an OGG detected by MIME alone may have been fetched
+            // as a partial Range response, so we must neither advertise nor serve
+            // WAV byte ranges for it — transcode the full (possibly partial) body
+            // and don't claim range support. `.ogg` paths (all our stems) get the
+            // full O(1)-seek treatment.
+            let canRange = pathIsOGG
+            if canRange, let range = HTTPProxyHandler.parseByteRange(
                 request.value(forHTTPHeaderField: "Range"), totalLength: total
             ) {
+                // 206 + Content-Range over the virtual WAV (44-byte header +
+                // linear PCM): stream only the requested slice, the decoder
+                // seeking to the target sample instead of decoding from 0.
                 let headerData = buildResponseHeader(
                     from: httpResponse,
                     overrideContentType: "audio/wav",
@@ -402,11 +406,13 @@ extension HTTPProxyHandler {
                 try await send(data: headerData, to: connection)
                 try await sendWavRange(decoder, from: range.start, to: range.end, on: connection)
             } else {
+                // Full 200 — advertise Accept-Ranges only when we could actually
+                // honour a follow-up range (a `.ogg` path we control end-to-end).
                 let headerData = buildResponseHeader(
                     from: httpResponse,
                     overrideContentType: "audio/wav",
                     contentLength: total,
-                    acceptRanges: true
+                    acceptRanges: canRange
                 )
                 try await send(data: headerData, to: connection)
                 try await send(data: decoder.wavHeader, to: connection)
