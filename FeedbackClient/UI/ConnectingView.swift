@@ -3,6 +3,7 @@
 
 import Combine
 import SwiftUI
+import UIKit
 import WebKit
 import Security
 
@@ -43,6 +44,11 @@ struct ConnectingView: View {
 
     /// Bridges CoreMIDI/CoreBluetooth events into the WKWebView JS context.
     @State private var midiBridge: MIDIWebBridge? = nil
+
+    /// Strong-reference seat for the pull-to-refresh wiring. `UIControl`'s
+    /// target-action does not retain its target, so the reloader must be held here
+    /// for the WebView's lifetime — same pattern as the delegate seats above.
+    @State private var reloader: WebViewReloader? = nil
 
     /// Incrementing this triggers `.task(id:)` to cancel the current session task and
     /// restart, implementing the "Try Again" reconnect flow without view dismissal.
@@ -202,6 +208,7 @@ struct ConnectingView: View {
         uiDelegate = nil
         navDelegate = nil
         midiBridge = nil
+        reloader = nil
         sessionIsRunning = false
         state = .connecting
 
@@ -243,13 +250,25 @@ struct ConnectingView: View {
         )
         wv.uiDelegate = del
         wv.navigationDelegate = nav
+        // Attach pull-to-refresh on the WebView's scroll view. reachable only where
+        // the page itself scrolls; naturally inert on viewport-fixed viz plugin views.
+        let refresher = WebViewReloader(webView: wv)
+
         webView = wv
         uiDelegate = del
         navDelegate = nav
         midiBridge = bridge
+        reloader = refresher
         bridge.attach(to: wv)
         bridge.start()
-        nav.onPageLoad = { Task { @MainActor in bridge.pageDidLoad() } }
+        // didFinish fires after every load — including a pull-triggered reload — so end
+        // the refresh spinner here (a no-op when the control isn't refreshing).
+        nav.onPageLoad = {
+            Task { @MainActor in
+                bridge.pageDidLoad()
+                refresher.endRefreshing()
+            }
+        }
         state = .ready
 
         // SAFETY: compile-time string constant — always a valid URL.
@@ -302,6 +321,57 @@ final class DecodeWarningBanner: ObservableObject {
     func dismiss() {
         token += 1   // invalidate any pending auto-dismiss
         message = nil
+    }
+}
+
+// MARK: - Pull-to-refresh
+
+/// Wires a pull-to-refresh gesture on the WebView's scroll view to `webView.reload()`.
+///
+/// The feedBack web UI updates plugins with a hot-load on the server, but the client
+/// interface must be refreshed to pick them up. There is no screen space for a
+/// persistent reload control, so this attaches a `UIRefreshControl` that only appears
+/// when the user pulls down at the top of a scrollable page.
+///
+/// ## Reachability
+/// A `UIRefreshControl` only triggers when its scroll view can be pulled past its top.
+/// `WKWebView` defaults its scroll view's `alwaysBounceVertical` to **true**, which would
+/// let the pull fire even on a fixed-content page; the reloader turns it **off** so the
+/// gesture is reachable exactly on the pages that scroll at the page level (settings,
+/// song/plugin lists — the ones you refresh after a plugin update) and is inert on
+/// viewport-fixed viz plugin views. A plugin whose own content scrolls internally
+/// (e.g. StaffView) uses a DOM `overflow` element that WebKit scrolls in place; that
+/// does not move this outer scroll view, so it can neither trigger nor conflict with a
+/// reload. (Final on-device behaviour depends on how WebKit manages the scroll view for
+/// the real feedBack DOM — see the PR's manual-verification note.)
+///
+/// ## Type rationale
+/// `class` + `NSObject` because `UIControl`'s target-action requires an ObjC-visible
+/// selector target, and `addTarget` does not retain it — `ConnectingView` holds the
+/// instance in `@State` for the WebView's lifetime, the same pattern as its delegates.
+@MainActor
+final class WebViewReloader: NSObject {
+    private weak var webView: WKWebView?
+    private let control = UIRefreshControl()
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init()
+        control.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
+        webView.scrollView.refreshControl = control
+        // WKWebView defaults this to true; turn it off so the pull is reachable only
+        // where the page actually scrolls, not on fixed-content viz views.
+        webView.scrollView.alwaysBounceVertical = false
+    }
+
+    @objc private func handleRefresh() {
+        webView?.reload()
+    }
+
+    /// Stop the refresh spinner. Safe to call when not refreshing (no-op). Driven by
+    /// the navigation delegate's `didFinish`, so the spinner ends when the reload lands.
+    func endRefreshing() {
+        control.endRefreshing()
     }
 }
 

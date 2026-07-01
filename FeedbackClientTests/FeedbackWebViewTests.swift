@@ -74,4 +74,28 @@ final class FeedbackWebViewTests: XCTestCase {
         // across the async suspension points.
         withExtendedLifetime((origObj1, origObj2)) {}
     }
+
+    // MARK: - Pull-to-refresh
+
+    /// `WebViewReloader` must attach a refresh control to the scroll view, and must
+    /// NOT force `alwaysBounceVertical` — that keeps the pull reachable only where the
+    /// page scrolls and inert on viewport-fixed viz plugin views (the agreed scope).
+    @MainActor
+    func testReloaderAttachesRefreshControlWithoutForcingBounce() {
+        let webView = WKWebView()
+        // WKWebView defaults alwaysBounceVertical to true, which would make the pull
+        // reachable even on fixed-content pages. The reloader must set it false so the
+        // pull is reachable only where the page actually scrolls.
+        let reloader = WebViewReloader(webView: webView)
+
+        XCTAssertNotNil(
+            webView.scrollView.refreshControl,
+            "pull-to-refresh control must be attached to the WebView's scroll view"
+        )
+        XCTAssertFalse(
+            webView.scrollView.alwaysBounceVertical,
+            "reloader must disable alwaysBounceVertical so refresh stays inert on fixed viz views"
+        )
+        withExtendedLifetime(reloader) {}
+    }
 }
