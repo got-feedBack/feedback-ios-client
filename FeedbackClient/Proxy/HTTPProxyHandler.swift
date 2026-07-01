@@ -500,9 +500,16 @@ extension HTTPProxyHandler {
             remaining -= c.count
         }
         // Pad if the decoder ended before the promised range (shouldn't happen —
-        // Content-Length was committed from the up-front stream length).
+        // Content-Length was committed from the up-front stream length). Send the
+        // zero-fill in bounded chunks so a large shortfall can't balloon into one
+        // huge allocation and undo the streaming/memory goals.
         if remaining > 0 {
-            try await send(data: Data(count: remaining), to: connection)
+            let padBlock = Data(count: min(remaining, 65536))
+            while remaining > 0 {
+                let n = min(remaining, padBlock.count)
+                try await send(data: n == padBlock.count ? padBlock : padBlock.prefix(n), to: connection)
+                remaining -= n
+            }
         }
     }
 
