@@ -568,9 +568,16 @@ extension HTTPProxyHandler {
         var suppressHeaders: Set<String> = [
             "transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive",
         ]
-        if overrideContentType != nil { suppressHeaders.insert("content-type") }
-        if contentRange != nil { suppressHeaders.insert("content-range") }
-        if acceptRanges { suppressHeaders.insert("accept-ranges") }
+        if overrideContentType != nil {
+            suppressHeaders.insert("content-type")
+            // Transcoding (OGG→WAV) replaces the byte space entirely, so ANY
+            // upstream range metadata is meaningless and must never be forwarded
+            // (a static origin advertising Accept-Ranges on the OGG would
+            // otherwise tell the client the WAV supports byte ranges we don't
+            // map). We author these ourselves below when applicable.
+            suppressHeaders.insert("accept-ranges")
+            suppressHeaders.insert("content-range")
+        }
 
         for (rawKey, rawValue) in httpResponse.allHeaderFields {
             let key = "\(rawKey)"
