@@ -42,7 +42,7 @@ struct WebSocketProxyHandler {
     /// - Parameters:
     ///   - connection: `NWConnection` to the WKWebView client. Must already be
     ///     started and have completed the WS handshake (101 sent).
-    ///   - path: Request-target from the upgrade request (e.g. `/ws/highway/foo.sloppak`).
+    ///   - path: Request-target from the upgrade request (e.g. `/ws/highway/foo.feedpak`).
     ///   - urlSession: Used to create the upstream `URLSessionWebSocketTask`.
     ///
     /// Returns when either side closes cleanly or the enclosing `Task` is cancelled.

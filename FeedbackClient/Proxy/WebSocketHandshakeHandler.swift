@@ -33,7 +33,7 @@ enum WebSocketHandshakeError: Error, LocalizedError {
 // MARK: - Parsed handshake request
 
 struct WebSocketHandshakeRequest: Sendable {
-    /// The request-target from the upgrade request line (e.g. `/ws/highway/foo.sloppak`).
+    /// The request-target from the upgrade request line (e.g. `/ws/highway/foo.feedpak`).
     let path: String
     let key: String
 }
