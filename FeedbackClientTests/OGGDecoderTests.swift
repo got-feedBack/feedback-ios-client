@@ -157,4 +157,35 @@ final class OGGDecoderTests: XCTestCase {
         XCTAssertFalse(decoder.didTruncate,
                        "A clean decode to the promised total must not flag truncation")
     }
+
+    /// seekToFrame must reposition the decoder so the PCM it then emits is
+    /// byte-identical to the tail of a full decode from that sample — this is
+    /// what makes HTTP Range / 206 seeks sample-accurate.
+    func testStreamDecoderSeekMatchesFullDecodeTail() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg))
+
+        decoder.seekToFrame(1000)                     // mono → 2 bytes/sample
+        var out = Data()
+        while let chunk = decoder.nextChunk() { out.append(chunk) }
+
+        let pcmStartByte = 44 + 1000 * 2
+        XCTAssertEqual(out, Data(fullWav[pcmStartByte...]),
+                       "seek(1000) + read must equal the full-decode PCM tail")
+    }
+
+    /// seekToFrame(0) then read must reproduce the entire PCM body (a seek to the
+    /// start is a no-op reposition, not a corruption).
+    func testStreamDecoderSeekToZeroReproducesWholePCM() throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        let decoder = try XCTUnwrap(OGGDecoder.StreamDecoder(ogg))
+
+        decoder.seekToFrame(0)
+        var out = Data()
+        while let chunk = decoder.nextChunk() { out.append(chunk) }
+
+        XCTAssertEqual(out, Data(fullWav[44...]), "seek(0) + read equals the whole PCM body")
+    }
 }

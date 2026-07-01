@@ -603,4 +603,127 @@ final class HTTPProxyHandlerTests: XCTestCase {
             "Unparseable request must produce a 400 — got: \(responseStr.prefix(30))"
         )
     }
+
+    // MARK: - Byte-range parsing (pure)
+
+    func testParseByteRangeOpenEnded() {
+        let r = HTTPProxyHandler.parseByteRange("bytes=44-", totalLength: 44144)
+        XCTAssertEqual(r?.start, 44)
+        XCTAssertEqual(r?.end, 44143)
+    }
+
+    func testParseByteRangeExplicitEnd() {
+        let r = HTTPProxyHandler.parseByteRange("bytes=0-43", totalLength: 44144)
+        XCTAssertEqual(r?.start, 0)
+        XCTAssertEqual(r?.end, 43)
+    }
+
+    func testParseByteRangeSuffix() {
+        let r = HTTPProxyHandler.parseByteRange("bytes=-100", totalLength: 1000)
+        XCTAssertEqual(r?.start, 900)
+        XCTAssertEqual(r?.end, 999)
+    }
+
+    func testParseByteRangeClampsEndToLength() {
+        let r = HTTPProxyHandler.parseByteRange("bytes=10-99999", totalLength: 1000)
+        XCTAssertEqual(r?.start, 10)
+        XCTAssertEqual(r?.end, 999)
+    }
+
+    func testParseByteRangeRejectsInvalid() {
+        XCTAssertNil(HTTPProxyHandler.parseByteRange(nil, totalLength: 1000))
+        XCTAssertNil(HTTPProxyHandler.parseByteRange("bytes=abc", totalLength: 1000))       // no dash
+        XCTAssertNil(HTTPProxyHandler.parseByteRange("bytes=0-10,20-30", totalLength: 1000)) // multi-range
+        XCTAssertNil(HTTPProxyHandler.parseByteRange("bytes=2000-", totalLength: 1000))     // start >= total
+        XCTAssertNil(HTTPProxyHandler.parseByteRange("items=0-10", totalLength: 1000))      // wrong unit
+        XCTAssertNil(HTTPProxyHandler.parseByteRange("bytes=", totalLength: 1000))          // empty spec
+    }
+
+    // MARK: - Range / 206 over the transcoded WAV
+
+    private var tinyOGGURL: URL {
+        Bundle(for: type(of: self)).url(forResource: "tiny", withExtension: "ogg")!
+    }
+
+    /// Split a raw HTTP response into (headerText, body).
+    private func splitResponse(_ response: Data) throws -> (header: String, body: Data) {
+        let sep = Data("\r\n\r\n".utf8)
+        let range = try XCTUnwrap(response.range(of: sep), "response missing header/body separator")
+        let header = String(data: response[..<range.lowerBound], encoding: .utf8) ?? ""
+        return (header, Data(response[range.upperBound...]))
+    }
+
+    /// Drive one OGG request (optionally with a Range header) through the proxy,
+    /// with the real tiny.ogg as the upstream body, and return the raw response.
+    private func requestTinyOGG(rangeHeader: String?) async throws -> Data {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        MockURLProtocol.handler = { _ in
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: URL(string: "http://127.0.0.1:8000/stems/guitar.ogg")!,
+                statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "audio/ogg", "Content-Length": "\(ogg.count)"]
+            ))
+            return (ogg, response)
+        }
+        defer { MockURLProtocol.handler = nil }
+
+        let (client, server) = try await makeConnectedTCPPair()
+        let handler = HTTPProxyHandler(upstreamBaseURL: URL(string: "http://127.0.0.1:8000")!)
+        let session = makeMockSession()
+        let handlerTask = Task { await handler.handle(server, urlSession: session) }
+        defer { handlerTask.cancel() }
+
+        await Task.yield()
+        var req = "GET /stems/guitar.ogg HTTP/1.1\r\nHost: localhost:8443\r\n"
+        if let rangeHeader { req += "Range: \(rangeHeader)\r\n" }
+        req += "\r\n"
+        try await send(Data(req.utf8), on: client)
+        return await receiveAll(from: client)
+    }
+
+    func testNoRangeServesFull200WithAcceptRanges() async throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        let (header, body) = try splitResponse(try await requestTinyOGG(rangeHeader: nil))
+        XCTAssertTrue(header.hasPrefix("HTTP/1.1 200"), "no Range → 200; got: \(header.prefix(40))")
+        XCTAssertTrue(header.contains("Content-Type: audio/wav"))
+        XCTAssertTrue(header.contains("Accept-Ranges: bytes"), "200 must advertise range support")
+        XCTAssertTrue(header.contains("Content-Length: \(fullWav.count)"))
+        XCTAssertEqual(body, fullWav, "full body is the whole transcoded WAV")
+    }
+
+    func testRangeReturns206PartialPCM() async throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        let total = fullWav.count
+        let (header, body) = try splitResponse(try await requestTinyOGG(rangeHeader: "bytes=44-"))
+        XCTAssertTrue(header.hasPrefix("HTTP/1.1 206"), "Range → 206; got: \(header.prefix(40))")
+        XCTAssertTrue(header.contains("Content-Type: audio/wav"))
+        XCTAssertTrue(header.contains("Accept-Ranges: bytes"))
+        XCTAssertTrue(header.contains("Content-Range: bytes 44-\(total - 1)/\(total)"), "got:\n\(header)")
+        XCTAssertTrue(header.contains("Content-Length: \(total - 44)"))
+        XCTAssertEqual(body.count, total - 44)
+        XCTAssertEqual(body, Data(fullWav[44...]), "PCM slice matches a full decode (seek-accurate)")
+    }
+
+    func testRangeWithinHeaderReturnsHeaderBytes() async throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        let (header, body) = try splitResponse(try await requestTinyOGG(rangeHeader: "bytes=0-43"))
+        XCTAssertTrue(header.hasPrefix("HTTP/1.1 206"))
+        XCTAssertTrue(header.contains("Content-Range: bytes 0-43/\(fullWav.count)"))
+        XCTAssertEqual(body.count, 44)
+        XCTAssertEqual(body, Data(fullWav[0..<44]), "in-header range returns the 44-byte WAV header")
+    }
+
+    func testMidStreamRangeIsSeekAccurate() async throws {
+        let ogg = try Data(contentsOf: tinyOGGURL)
+        let fullWav = try XCTUnwrap(OGGDecoder.decodeToWAV(ogg))
+        // tiny.ogg is mono 16-bit → 2 bytes/sample. Seek to sample 1000.
+        let start = 44 + 1000 * 2
+        let (header, body) = try splitResponse(try await requestTinyOGG(rangeHeader: "bytes=\(start)-"))
+        XCTAssertTrue(header.hasPrefix("HTTP/1.1 206"))
+        XCTAssertTrue(header.contains("Content-Range: bytes \(start)-\(fullWav.count - 1)/\(fullWav.count)"))
+        XCTAssertEqual(body, Data(fullWav[start...]), "PCM from sample 1000 matches a full decode")
+    }
 }

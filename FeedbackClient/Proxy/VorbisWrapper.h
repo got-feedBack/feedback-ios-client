@@ -43,6 +43,14 @@ void *feedbc_ogg_open(
 /// (so `returned * channels` shorts were produced), or 0 at end of stream.
 int feedbc_ogg_read(void *handle, short *buffer, int num_shorts);
 
+/// Reposition the decoder so the next feedbc_ogg_read starts at
+/// `sample_offset_per_channel` (samples per channel from the stream start).
+///
+/// Enables serving an HTTP byte range without decoding the whole file from 0.
+/// Negative offsets are clamped to 0. Returns 1 on success, 0 on failure or a
+/// NULL handle.
+int feedbc_ogg_seek(void *handle, int sample_offset_per_channel);
+
 /// Close a handle returned by feedbc_ogg_open and free all associated memory.
 /// Safe to call with NULL.
 void feedbc_ogg_close(void *handle);

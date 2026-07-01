@@ -144,6 +144,18 @@ enum OGGDecoder {
             feedbc_ogg_close(handle)
         }
 
+        /// Reposition the decoder so the next `nextChunk()` starts at
+        /// `framePerChannel` (samples per channel from the start). Used to serve
+        /// an HTTP byte range without decoding the file from 0. Clamps to the
+        /// stream length and resets the emitted counter + exhaustion so the
+        /// stream continues forward from the target.
+        func seekToFrame(_ framePerChannel: Int) {
+            let f = max(0, min(framePerChannel, totalSamplesPerChannel))
+            feedbc_ogg_seek(handle, Int32(f))
+            emittedPerChannel = f
+            exhausted = false
+        }
+
         /// Next block of interleaved 16-bit PCM, or `nil` once the full body has
         /// been emitted. The concatenation of every chunk is exactly `dataSize`
         /// bytes regardless of decode errors.

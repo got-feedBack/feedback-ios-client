@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+**HTTP Range / 206 support for transcoded WAV stems**
+The proxy now honours a client `Range` request on the OGG→WAV transcode path,
+serving `206 Partial Content` with `Content-Range` (and advertising
+`Accept-Ranges: bytes` on both full and partial responses). Because the virtual
+WAV is a 44-byte header followed by linear PCM, a byte range maps directly to a
+sample range: the decoder **seeks** to the target sample (new
+`feedbc_ogg_seek` / `OGGDecoder.StreamDecoder.seekToFrame`) rather than decoding
+from 0, and only the requested slice is streamed — so the decoded PCM stays
+block-bounded. This makes stem **seeks O(1)** for the streaming `stems` plugin
+(which sends a range and uses the `206` when present, falling back to
+re-streaming from the start otherwise) and gives the core `<audio>` seek bar
+real range support too. stb_vorbis still needs the whole OGG, so the upstream
+fetch is unchanged (upstream `Range` is still stripped).
+
 ## [0.1.0] — 2026-06-27
 
 Initial release.

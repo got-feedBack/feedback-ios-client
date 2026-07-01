@@ -93,6 +93,15 @@ int feedbc_ogg_read(void *handle, short *buffer, int num_shorts) {
     return stb_vorbis_get_samples_short_interleaved(s->v, s->channels, buffer, num_shorts);
 }
 
+int feedbc_ogg_seek(void *handle, int sample_offset_per_channel) {
+    if (!handle) return 0;
+    if (sample_offset_per_channel < 0) sample_offset_per_channel = 0;
+    feedbc_ogg_stream *s = (feedbc_ogg_stream *)handle;
+    // stb_vorbis_seek positions so the next get_samples call returns starting at
+    // `sample_number` (per channel). Returns 1 on success, 0 on failure.
+    return stb_vorbis_seek(s->v, (unsigned int)sample_offset_per_channel);
+}
+
 void feedbc_ogg_close(void *handle) {
     if (!handle) return;
     feedbc_ogg_stream *s = (feedbc_ogg_stream *)handle;
