@@ -25,7 +25,7 @@ synthetic Web MIDI API into the page, so MIDI keyboards and controllers work wit
 feedBack's existing plugins without any server-side changes.
 
 **OGG audio stems.** iOS WebKit has no OGG Vorbis codec. The app transcodes OGG stems to
-WAV in the proxy layer before they reach the WebView, so sloppak songs play back correctly.
+WAV in the proxy layer before they reach the WebView, so feedpak songs play back correctly.
 
 The app works on both iPhone and iPad. It is essentially an enhanced browser scoped to
 feedBack — all notation rendering, note detection, and plugin logic run inside the WebView
