@@ -380,19 +380,49 @@ extension HTTPProxyHandler {
         // resident — the WAV header and exact Content-Length come from the
         // stream's up-front length, then PCM blocks are pumped one at a time.
         if isOGGAudio, let decoder = OGGDecoder.StreamDecoder(body) {
-            let headerData = buildResponseHeader(
-                from: httpResponse,
-                overrideContentType: "audio/wav",
-                contentLength: decoder.contentLength
-            )
-            try await send(data: headerData, to: connection)
-            try await send(data: decoder.wavHeader, to: connection)
-            while let chunk = decoder.nextChunk() {
-                try await send(data: chunk, to: connection)
+            let total = decoder.contentLength
+            // Range/206 is only safe when we hold the WHOLE OGG. We strip the
+            // client's upstream Range (so upstream returns a full body) ONLY for
+            // `.ogg` paths; an OGG detected by MIME alone may have been fetched
+            // as a partial Range response, so we must neither advertise nor serve
+            // WAV byte ranges for it — transcode the full (possibly partial) body
+            // and don't claim range support. `.ogg` paths (all our stems) get the
+            // full O(1)-seek treatment.
+            let canRange = pathIsOGG
+            if canRange, let range = HTTPProxyHandler.parseByteRange(
+                request.value(forHTTPHeaderField: "Range"), totalLength: total
+            ) {
+                // 206 + Content-Range over the virtual WAV (44-byte header +
+                // linear PCM): stream only the requested slice, the decoder
+                // seeking to the target sample instead of decoding from 0.
+                let headerData = buildResponseHeader(
+                    from: httpResponse,
+                    overrideContentType: "audio/wav",
+                    contentLength: range.end - range.start + 1,
+                    statusOverride: 206,
+                    contentRange: "bytes \(range.start)-\(range.end)/\(total)",
+                    acceptRanges: true
+                )
+                try await send(data: headerData, to: connection)
+                try await sendWavRange(decoder, from: range.start, to: range.end, on: connection)
+            } else {
+                // Full 200 — advertise Accept-Ranges only when we could actually
+                // honour a follow-up range (a `.ogg` path we control end-to-end).
+                let headerData = buildResponseHeader(
+                    from: httpResponse,
+                    overrideContentType: "audio/wav",
+                    contentLength: total,
+                    acceptRanges: canRange
+                )
+                try await send(data: headerData, to: connection)
+                try await send(data: decoder.wavHeader, to: connection)
+                while let chunk = decoder.nextChunk() {
+                    try await send(data: chunk, to: connection)
+                }
             }
-            // The full Content-Length has now been emitted (silence-padded if the
-            // decode truncated). Report the dropout only after a clean completion,
-            // so surfacing it never interferes with the committed response.
+            // The committed Content-Length has now been emitted (silence-padded if
+            // the decode truncated). Report the dropout only after a clean
+            // completion, so surfacing it never interferes with the response.
             if decoder.didTruncate {
                 let name = request.url?.lastPathComponent ?? "an audio file"
                 onDecodeWarning?("Audio dropout in \(name) — part of the file was corrupt and played as silence.")
@@ -433,6 +463,91 @@ extension HTTPProxyHandler {
         }
     }
 
+    /// Stream the bytes of the virtual WAV (44-byte header + linear PCM) over the
+    /// inclusive byte range [start, end] to `connection`, decoding only the PCM
+    /// the range needs. The decoder seeks to the first sample the range touches,
+    /// so this never decodes the file from 0 and never materialises the whole PCM.
+    private func sendWavRange(
+        _ decoder: OGGDecoder.StreamDecoder,
+        from start: Int, to end: Int,
+        on connection: NWConnection
+    ) async throws {
+        // Header portion (bytes 0..<44), when the range reaches into it.
+        if start < 44 {
+            let hEnd = min(end + 1, 44)
+            let header = decoder.wavHeader
+            let lo = header.index(header.startIndex, offsetBy: start)
+            let hi = header.index(header.startIndex, offsetBy: hEnd)
+            try await send(data: header[lo..<hi], to: connection)
+        }
+        // PCM portion (virtual bytes >= 44).
+        guard end >= 44 else { return }
+        let pcmStart = max(start, 44) - 44                 // byte offset into PCM data
+        var remaining = end - max(start, 44) + 1
+        let blockAlign = max(1, decoder.channels * 2)
+        decoder.seekToFrame(pcmStart / blockAlign)          // frame-align the seek
+        var skip = pcmStart % blockAlign                    // sub-frame lead-in to drop
+        while remaining > 0, let chunk = decoder.nextChunk() {
+            var c = chunk
+            if skip > 0 {
+                let s = min(skip, c.count)
+                c = c.dropFirst(s)
+                skip -= s
+                if c.isEmpty { continue }
+            }
+            if c.count > remaining { c = c.prefix(remaining) }
+            try await send(data: c, to: connection)
+            remaining -= c.count
+        }
+        // Pad if the decoder ended before the promised range (shouldn't happen —
+        // Content-Length was committed from the up-front stream length). Send the
+        // zero-fill in bounded chunks so a large shortfall can't balloon into one
+        // huge allocation and undo the streaming/memory goals.
+        if remaining > 0 {
+            let padBlock = Data(count: min(remaining, 65536))
+            while remaining > 0 {
+                let n = min(remaining, padBlock.count)
+                try await send(data: n == padBlock.count ? padBlock : padBlock.prefix(n), to: connection)
+                remaining -= n
+            }
+        }
+    }
+
+    /// Parse a single HTTP byte-range request against a known total length.
+    ///
+    /// Returns the inclusive [start, end] byte range, or nil when the header is
+    /// absent, malformed, multi-range, or unsatisfiable — in which case the
+    /// caller serves the full 200 body. Supports `bytes=start-end`,
+    /// `bytes=start-` (to EOF), and `bytes=-suffix` (final N bytes).
+    static func parseByteRange(_ value: String?, totalLength: Int) -> (start: Int, end: Int)? {
+        guard let value, totalLength > 0 else { return nil }
+        let spec = value.trimmingCharacters(in: .whitespaces)
+        guard spec.hasPrefix("bytes=") else { return nil }
+        let body = spec.dropFirst("bytes=".count)
+        guard body.firstIndex(of: ",") == nil else { return nil } // single range only
+        guard let dash = body.firstIndex(of: "-") else { return nil }
+        let startStr = body[body.startIndex..<dash].trimmingCharacters(in: .whitespaces)
+        let endStr = body[body.index(after: dash)...].trimmingCharacters(in: .whitespaces)
+        var start: Int
+        var end: Int
+        if startStr.isEmpty {
+            guard let n = Int(endStr), n > 0 else { return nil } // suffix "bytes=-N"
+            start = max(0, totalLength - n)
+            end = totalLength - 1
+        } else {
+            guard let s = Int(startStr) else { return nil }
+            start = s
+            if endStr.isEmpty {
+                end = totalLength - 1
+            } else {
+                guard let e = Int(endStr) else { return nil }
+                end = min(e, totalLength - 1)
+            }
+        }
+        guard start >= 0, start < totalLength, end >= start else { return nil }
+        return (start, end)
+    }
+
     /// Build the downstream HTTP/1.1 response header block from `httpResponse`.
     ///
     /// Headers suppressed and the reasons:
@@ -442,19 +557,34 @@ extension HTTPProxyHandler {
     /// - `content-length`: rewritten to `contentLength` so the length is always accurate.
     /// - `connection`, `keep-alive`: hop-by-hop; replaced by our own Connection: close.
     /// - `content-type`: suppressed when `overrideContentType` is set (OGG→WAV) so we inject it.
+    /// - `content-range` / `accept-ranges`: authored here for the WAV/range path; any
+    ///   upstream copy is dropped so we control them.
     private func buildResponseHeader(
         from httpResponse: HTTPURLResponse,
         overrideContentType: String?,
-        contentLength: Int
+        contentLength: Int,
+        statusOverride: Int? = nil,
+        contentRange: String? = nil,
+        acceptRanges: Bool = false
     ) -> Data {
         var headerData = Data()
-        let statusText = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
-        headerData.append(Data("HTTP/1.1 \(httpResponse.statusCode) \(statusText)\r\n".utf8))
+        let status = statusOverride ?? httpResponse.statusCode
+        let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
+        headerData.append(Data("HTTP/1.1 \(status) \(statusText)\r\n".utf8))
 
         var suppressHeaders: Set<String> = [
             "transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive",
         ]
-        if overrideContentType != nil { suppressHeaders.insert("content-type") }
+        if overrideContentType != nil {
+            suppressHeaders.insert("content-type")
+            // Transcoding (OGG→WAV) replaces the byte space entirely, so ANY
+            // upstream range metadata is meaningless and must never be forwarded
+            // (a static origin advertising Accept-Ranges on the OGG would
+            // otherwise tell the client the WAV supports byte ranges we don't
+            // map). We author these ourselves below when applicable.
+            suppressHeaders.insert("accept-ranges")
+            suppressHeaders.insert("content-range")
+        }
 
         for (rawKey, rawValue) in httpResponse.allHeaderFields {
             let key = "\(rawKey)"
@@ -465,6 +595,12 @@ extension HTTPProxyHandler {
 
         if let ct = overrideContentType {
             headerData.append(Data("Content-Type: \(ct)\r\n".utf8))
+        }
+        if acceptRanges {
+            headerData.append(Data("Accept-Ranges: bytes\r\n".utf8))
+        }
+        if let cr = contentRange {
+            headerData.append(Data("Content-Range: \(cr)\r\n".utf8))
         }
         headerData.append(Data("Content-Length: \(contentLength)\r\n".utf8))
         headerData.append(Data("Connection: close\r\n".utf8))
