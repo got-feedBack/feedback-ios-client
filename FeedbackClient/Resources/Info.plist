@@ -22,6 +22,12 @@
 	<string>fee[dB]ack</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.education</string>
+	<key>UIAppFonts</key>
+	<array>
+		<!-- Caveat 700 (OFL-licensed, Google Fonts), used only for the "Client" wordmark
+		     accent — see BrandTheme.swift's Font.brandScript. -->
+		<string>Caveat-Bold.ttf</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -30,7 +36,13 @@
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<!-- Storyboard-free launch screen (iOS 14+): a solid background color avoids
+		     the default-white system launch screen flashing before the first dark
+		     SwiftUI frame paints. -->
+		<key>UIColorName</key>
+		<string>LaunchBackgroundColor</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
