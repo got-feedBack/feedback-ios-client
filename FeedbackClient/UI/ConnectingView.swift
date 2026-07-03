@@ -60,6 +60,20 @@ struct ConnectingView: View {
     /// `onDecodeWarning` sink; auto-dismisses and re-arms per stem.
     @StateObject private var decodeBanner = DecodeWarningBanner()
 
+    /// True once the `WKWebView`'s first navigation has finished.
+    ///
+    /// `state` flips `.connecting` → `.ready` as soon as the `WKWebView` is built —
+    /// before `wv.load()` is even called — so that `WebViewRepresentable` mounts and
+    /// the local proxy listener gets a guaranteed render-cycle head start on the
+    /// WebView's first connection attempt (see the ordering comment in
+    /// `startSession()`). That means `.ready` reflects "the WebView exists", not
+    /// "the WebView has content" — the WKWebView shows its own blank white
+    /// background for however long the load takes. This flag drives an overlay of
+    /// the branded loading UI on top of the (already-mounted, already-loading)
+    /// WebView until it actually finishes, so the loading screen stays visible for
+    /// its real duration instead of vanishing after a handful of milliseconds.
+    @State private var webViewHasLoadedOnce = false
+
     @Environment(\.dismiss) private var dismiss
 
     // MARK: - Body
@@ -68,51 +82,68 @@ struct ConnectingView: View {
         Group {
             switch state {
             case .connecting:
-                VStack(spacing: 20) {
-                    ProgressView()
-                        .scaleEffect(1.5)
-                    Text("Connecting to \(config.host):\(config.port)…")
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                        .accessibilityLabel("Connecting to server at \(config.host) port \(config.port)")
-                }
-                .padding()
+                loadingContent
 
             case .ready:
                 if let wv = webView {
-                    WebViewRepresentable(webView: wv)
-                        .ignoresSafeArea()
+                    ZStack {
+                        WebViewRepresentable(webView: wv)
+                            .ignoresSafeArea()
+                        // See `webViewHasLoadedOnce` — covers the WebView's own blank
+                        // background for the real duration of its first load.
+                        if !webViewHasLoadedOnce {
+                            loadingContent
+                        }
+                    }
                 }
 
             case .failed(let message):
-                VStack(spacing: 24) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 48))
-                        .foregroundStyle(.red)
-                    Text("Connection Failed")
-                        .font(.title2)
-                        .bold()
-                    Text(message)
-                        .font(.body)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 16) {
-                        Button("Go Back") {
-                            dismiss()
+                ZStack {
+                    BrandBackground(ribbonOpacity: 0.25)
+                    VStack(spacing: 22) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 50))
+                            .foregroundStyle(Color.brandAccentError)
+                        Text("Connection Failed")
+                            .font(.brandHeadline)
+                            .foregroundStyle(Color.brandTextPrimary)
+                        Text(message)
+                            .font(.brandErrorBody)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(Color.brandTextSecondaryDim)
+                        HStack(spacing: 14) {
+                            Button {
+                                dismiss()
+                            } label: {
+                                Text("Go Back")
+                                    .font(.brandButtonLabel)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(SecondaryPillButtonStyle())
+
+                            Button {
+                                reconnectID += 1
+                            } label: {
+                                Text("Try Again")
+                                    .font(.brandButtonLabel)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(PrimaryPillButtonStyle(horizontalPadding: 30, verticalPadding: 13))
                         }
-                        .buttonStyle(.bordered)
-                        Button("Try Again") {
-                            reconnectID += 1
-                        }
-                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 8)
                     }
+                    .padding(.horizontal, 90)
                 }
-                .padding()
             }
         }
         .navigationTitle(titleForState)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(toolbarVisibilityForState, for: .navigationBar)
+        // Full-bleed dark background per the handoff — let the screen's own background
+        // show through the nav bar instead of the system's light/blurred material, and
+        // tint the back button + title white to match.
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .overlay(alignment: .top) {
             if let message = decodeBanner.message {
                 decodeBannerView(message)
@@ -170,6 +201,26 @@ struct ConnectingView: View {
         return .visible
     }
 
+    /// Branded waveform + status copy. Shown for the `.connecting` case, and
+    /// layered over the `WKWebView` in `.ready` until its first load finishes —
+    /// see `webViewHasLoadedOnce`.
+    private var loadingContent: some View {
+        ZStack {
+            BrandBackground(ribbonOpacity: 0.25)
+            VStack(spacing: 28) {
+                WaveformView()
+                // Static per the approved 1c mock (design_handoff_feedback_client_styling) —
+                // the dynamic host:port string still surfaces on the .failed screen below,
+                // so the happy-path loading state stays uncluttered. VoiceOver still gets
+                // the concrete host/port via the accessibility label.
+                Text("Listening for feedBack…")
+                    .font(.brandStatus)
+                    .foregroundStyle(Color.brandTextSecondary)
+                    .accessibilityLabel("Connecting to server at \(config.host) port \(config.port)")
+            }
+        }
+    }
+
     /// Transient top banner for a non-fatal decode dropout. Tapping dismisses it
     /// early; otherwise `DecodeWarningBanner` clears it after a few seconds.
     private func decodeBannerView(_ message: String) -> some View {
@@ -204,6 +255,7 @@ struct ConnectingView: View {
         midiBridge = nil
         sessionIsRunning = false
         state = .connecting
+        webViewHasLoadedOnce = false
 
         oldBridge?.stop()
         if let old = oldSession {
@@ -249,7 +301,10 @@ struct ConnectingView: View {
         midiBridge = bridge
         bridge.attach(to: wv)
         bridge.start()
-        nav.onPageLoad = { Task { @MainActor in bridge.pageDidLoad() } }
+        nav.onPageLoad = { Task { @MainActor in
+            bridge.pageDidLoad()
+            webViewHasLoadedOnce = true
+        } }
         state = .ready
 
         // SAFETY: compile-time string constant — always a valid URL.

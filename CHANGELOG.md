@@ -8,6 +8,17 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+**Official brand identity — app icon and dark theme restyle**
+Replaces the placeholder app icon and the plain light-mode `Form`/system UI on the
+Configuration, Loading, and Connection Failed screens with the official fee[dB]ack
+brand: the symbol mark (app icon, composited onto the brand's dark background with
+its signature radial glow), the wordmark + "Client" script lockup, a shared dark
+background (radial glow + decorative "ribbon lines" motif) across all three screens,
+and a bar-for-bar recreation of the web app's loading waveform — including a
+traveling luminosity glow synced across the bars, not present in the original
+design handoff, added after review. No behavior changes: all persistence, Bonjour
+discovery, session lifecycle, and error-recovery logic is untouched. Closes #11, #12.
+
 **HTTP Range / 206 support for transcoded WAV stems**
 The proxy now honours a client `Range` request on the OGG→WAV transcode path,
 serving `206 Partial Content` with `Content-Range` (and advertising
